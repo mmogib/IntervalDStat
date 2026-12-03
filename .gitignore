@@ -1,0 +1,34 @@
+# Results of the experiments: the database and the logs are written by the scripts. The database
+# of the paper is attached to a release, not tracked.
+results/**
+!results/**/
+!results/**/.gitkeep
+
+# Tables and figures written by s70_tables.jl and s70_figures.jl
+output/**
+!output/**/
+!output/**/.gitkeep
+
+# Third-party data: downloaded by the user, never redistributed (see data/README.md)
+data/**
+!data/**/
+!data/README.md
+!data/**/.gitkeep
+
+# Temporary files of interrupted writes
+*.tmp.*
+
+# Local notes
+CLAUDE.md
+
+# Julia coverage and allocation files
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
