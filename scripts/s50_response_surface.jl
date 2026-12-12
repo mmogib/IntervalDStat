@@ -11,10 +11,10 @@
 #   Study N, the NIST CVD experiment (p = 2): uniformity and stress, sense :min, with simultaneous
 #     and individual intervals. 4 data sets. Their paths go to the table `paths`.
 #   Study G, the generator `synthetic_response_surface`, one dial at a time around p = 10, 3
-#     centre runs, ⌈p/4⌉ active factors, σ = 0.25: p ∈ {3, 5, 20, 40}, σ ∈ {0.1, 1}, squares on
+#     centre runs, ⌈p/4⌉ active factors, σ = 0.25: p ∈ {3, 5, 20}, σ ∈ {0.1, 1}, squares on
 #     every factor, individual intervals, and the null setting (no active factor, a control).
-#     10 settings, seeds 101–105.
-# Starts, the same for the five methods: `centre` (z = 0), `+u` and `-u` (u = σ/√p, random
+#     9 settings, seeds 101–105. The scope is p ≤ 20.
+# Starts, the same for every method: `centre` (z = 0), `+u` and `-u` (u = σ/√p, random
 # signs), and `axis_sig` and `axis_ns` (u with the coordinate of a significant, or a
 # non-significant, main effect set to 0, the first in a random order). The significance is that of
 # the Bonferroni intervals of the same data, so both coverages get the same starts. A start with
@@ -38,15 +38,16 @@
 # Usage:  cd jcode && julia --project=. scripts/s50_response_surface.jl [flags]
 #   --quick      the seed 101 only, for the generator
 #   --study=N    one study only (N or G; default both)
-#   --cut=1      the runtime rule: p = 40 runs the seeds 101–103. --cut=2: also p = 20. Default 0.
+#   --cut=1      the runtime rule: p = 20 runs the seeds 101–103. Default 0, all five seeds.
 #   --force      run again the runs and the centre checks already stored
 #   --summary    print the summary of the stored runs, then exit
-#   --export     write results/s50_runs.csv, results/s50_referee.csv and results/s50_paths.csv,
-#                then exit
-#   --db=PATH    use the database at PATH instead of results/experiments.db
+#   --export     write results/s50_runs.csv, results/s50_referee.csv, results/s50_checkpoints.csv
+#                and results/s50_paths.csv, then exit
+#   --db=PATH    use the database at PATH instead of results/experiments_v2.db
 #
-# Output: tables results, history, referee, instances, paths, s50_points and s50_centre_checks in
-#         results/experiments.db, the console and results/logs/log_s50_response_surface_<time>.txt
+# Output: tables results, history, referee, checkpoints, instances, paths, s50_points and
+#         s50_centre_checks in results/experiments_v2.db, the console and
+#         results/logs/log_s50_response_surface_<time>.txt
 # ============================================================================
 
 push!(LOAD_PATH, joinpath(@__DIR__, "..", "src"))
@@ -63,7 +64,6 @@ const MARGIN = 1.0                 # μ = μ_c + MARGIN
 const SEEDS = 101:105              # the generator; not the seeds of the tests
 const NIST_SEED = 101              # the start seed of the NIST data sets
 const START_OFFSET = 30_000        # the start streams, apart from those of the data
-const RISE_TOL = 1e-9              # rise: f₋ rose by more than RISE_TOL·(1 + |f₋(x⁰)|)
 const NIST_FILE = joinpath(IntervalDStat.DATA_ROOT, "nist", "IMPROVE-5_4_7_3.DAT")
 const NIST_CODING = (pressure_centre = 42.0, pressure_half = 38.0, ratio_centre = 6.0,
                      ratio_half = 4.0)                 # torr and H2/WF6, from the data file
@@ -177,17 +177,16 @@ gset(label; p = 10, n_main = cld(p, 4), sigma = 0.25, all_squares = false, simul
     (study = "G", label = label, p = p, n_main = n_main, sigma = sigma, all_squares = all_squares,
      simultaneous = simultaneous)
 
-# The 10 settings of study G: the base, then one dial at a time.
+# The 9 settings of study G: the base, then one dial at a time.
 g_settings() = [gset("base"), gset("p=3"; p = 3), gset("p=5"; p = 5), gset("p=20"; p = 20),
-                gset("p=40"; p = 40), gset("sigma=0.1"; sigma = 0.1),
+                gset("sigma=0.1"; sigma = 0.1),
                 gset("sigma=1"; sigma = 1.0), gset("all squares"; all_squares = true),
                 gset("individual"; simultaneous = false), gset("null"; n_main = 0)]
 
 # The seeds of a setting of G: all five, or as cut by the runtime rule, or 101 for a quick run.
 function g_seeds(c, quick::Bool, cut::Int)
     quick && return SEEDS[1:1]
-    c.p == 40 && cut >= 1 && return SEEDS[1:3]
-    c.p == 20 && cut >= 2 && return SEEDS[1:3]
+    c.p == 20 && cut >= 1 && return SEEDS[1:3]
     return SEEDS
 end
 
@@ -408,8 +407,8 @@ function forecast(tee, times, total, skipped)
     println(tee, "\n--- The runtime rule ---")
     @printf(tee, "  Wall times: H %.0f s, N %.0f s, G₁ %.0f s.\n", H, t(:N), t(:G1))
     @printf(tee, "  T̂ = H + N + 5G₁ = %.2f h.\n", (H + t(:N) + 5t(:G1)) / 3600)
-    println(tee, "  If T̂ > 10 h, decide before the run. The cuts, in this order: ",
-            "--cut=1 (p = 40 to seeds 101–103), --cut=2 (also p = 20).")
+    println(tee, "  If T̂ > 10 h, decide before the run. The cut: ",
+            "--cut=1 (p = 20 to seeds 101–103).")
     skipped > 0 && println(tee, "  Not a valid forecast: $skipped runs were already stored and ",
                            "skipped. Run the quick run on a new database.")
 end
@@ -442,17 +441,6 @@ const _ROW = Printf.Format("  %-14s %-13s %-10s %3s %4s %4s %4s %4s %4s %4s %4s 
                            "%6s %4s\n")
 const _OWN = ("passed", "maxiter", "time_limit", "cell_cap")
 const _THRESHOLDS = (1e-4, 1e-6, 1e-8)
-
-# The final residual of a referee row, min(ρ₋, ρ₊)/scale, with ρ₊ only when its QP ended `ok`,
-# as in s30. `missing` when neither is available, which counts as above every threshold.
-function final_residual(x)
-    x === nothing && return missing
-    v = Float64[]
-    !ismissing(x.rho_minus) && isfinite(x.rho_minus) && push!(v, x.rho_minus)
-    isequal(x.rho_plus_status, "ok") && !ismissing(x.rho_plus) && isfinite(x.rho_plus) &&
-        push!(v, x.rho_plus)
-    return isempty(v) ? missing : minimum(v)
-end
 
 centre_rows(db, name) = DataFrame(DBI.execute(db, """
     SELECT eps, passed, rho_plus_status, analytic_stationary, margin FROM s50_centre_checks
@@ -558,7 +546,7 @@ end
 
 # The rows of one data set or setting: one per method and start group. The `centre` runs of the
 # data sets whose z = 0 passes the referee at ε = 0 are the group "centre ctl".
-function summary_group(db, tee, label, insts, specs, tot)
+function summary_group(db, tee, label, insts, specs, tot, rows)
     census_line(db, tee, label, insts)
     runs = Dict(g => [] for g in START_GROUPS)
     for ins in insts
@@ -574,6 +562,9 @@ function summary_group(db, tee, label, insts, specs, tot)
         isempty(runs[g]) && continue
         h = config_identity(spec; maxiter = MAXITER, time_limit = TIME_LIMIT,
                             B_rule = B_RULE).hash
+        push!(rows, (label = label * " " * g, method = mlabel,
+                     runs = [(hash = h, problem = u.ins.p, init = u.label, x0 = u.x0, B = u.ins.B)
+                             for u in runs[g]]))
         R, F, L0, X = DataFrame[], DataFrame[], Float64[], Vector{Float64}[]
         for u in runs[g]
             got = stored_run(db, h, u.ins.p, u.label)
@@ -658,6 +649,7 @@ function summary(db, tee, cfg)
     tot = Dict{Symbol,Any}(:notrun => 0, :other => 0, :noref => 0, :incomplete => 0,
                            :too_large => 0, :invalid => 0, :nopoint => 0, :nopath => 0,
                            :flags => Dict{String,Int}())
+    rows = []                                 # for `outcome_table`
     println(tee, "\n--- Summary (s50: μ = μ_c + 1, B rule spectral, maxiter $MAXITER; ",
             cfg.quick ? "seed 101" : "seeds $(first(SEEDS))–$(last(SEEDS)), cut $(cfg.cut)",
             ") ---")
@@ -669,7 +661,7 @@ function summary(db, tee, cfg)
                       "maxrise", "unas", "iter", "time s", "LP", "QP", "LP/it", "s/it", "|A|",
                       "rank", "|A|ε", "rkε", "‖z‖∞", "out")
         for (label, items) in study_items(study, cfg.quick, cfg.cut)
-            summary_group(db, tee, label, [build(c, s) for (c, s) in items], specs, tot)
+            summary_group(db, tee, label, [build(c, s) for (c, s) in items], specs, tot, rows)
         end
     end
     fl = tot[:flags]
@@ -703,6 +695,7 @@ function summary(db, tee, cfg)
             "point, its start, is not a final point. centre ctl: the `centre` runs of the ",
             "data sets whose z = 0 passes at ε = 0, controls. Per-level values: ",
             "results/s50_referee.csv.")
+    outcome_table(db, tee, rows)
 end
 
 # ============================================================================
@@ -786,7 +779,7 @@ function main()
     all(in(("N", "G")), chosen) || error("--study needs N or G")
     c = value("--cut=")
     cut = c === nothing ? 0 : something(tryparse(Int, c), -1)
-    cut in 0:2 || error("--cut needs 0, 1 or 2")
+    cut in 0:1 || error("--cut needs 0 or 1")
     d = value("--db=")
     dbpath = d === nothing ? IntervalDStat.DB_PATH : d
     isempty(dbpath) && error("--db needs a path")
@@ -810,6 +803,7 @@ function main()
             end
             export_both(db, tee, export_instance_runs_csv, "s50_runs.csv")
             export_both(db, tee, export_instance_referee_csv, "s50_referee.csv")
+            export_both(db, tee, export_checkpoints_csv, "s50_checkpoints.csv")
             export_paths(db, tee, "s50_paths.csv")
             return
         end

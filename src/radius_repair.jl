@@ -98,7 +98,9 @@
 #     the original model, so a step that the LP gets wrong is rejected, or else passes the
 #     validation.
 
-const RADIUS_REPAIR_VERSION  = "3.0.1"   # 3.0.1: an overflowing aggregate sum falls back, and
+const RADIUS_REPAIR_VERSION  = "3.0.2"   # 3.0.2: a small residual of the stopping test is
+                                         # refined (`_min_residual`), the steps unchanged.
+                                         # 3.0.1: an overflowing aggregate sum falls back, and
                                          # no aggregate scan starts after the deadline.
                                          # 3.0.0: the aggregate repair ray, one LP model per
                                          # point. 2.0.2: B checked in Float64.
@@ -114,16 +116,17 @@ const _REUSE_SLACK = 1e-6   # the band row counts as slack when (W_x(d⁰) - w_x
     RRCounters
 
 Work counters of one run: backend LP solves, backend QP solves, analytic repair scans, and
-subproblems that failed or did not validate. One ρ₊ can take two QP solves (`_min_residual`),
-and both count in `qp`. A first attempt that hands over to the second is not a failure.
+subproblems that failed or did not validate. One ρ₊ can take several QP solves (`_min_residual`),
+and all count in `qp`. A first attempt that hands over to the second is not a failure.
 """
 mutable struct RRCounters
     lp::Int
     qp::Int
     scan::Int
     fail::Int
+    hipo::Int             # the QP solves started by the fallback solver, included in `qp`
 end
-RRCounters() = RRCounters(0, 0, 0, 0)
+RRCounters() = RRCounters(0, 0, 0, 0, 0)
 
 """
     _LPCache()
@@ -683,5 +686,5 @@ function radius_repair(p::IntervalCoefficientProblem, x0::AbstractVector;
                        cpu_time = elapsed_since(c0), x = x, flag = flag, history = history,
                        f_lower = fl, f_upper = fu, grad_evals = grad_evals,
                        lp_calls = cnt.lp, qp_calls = cnt.qp, scan_calls = cnt.scan,
-                       solver_failures = cnt.fail, stop_value = value)
+                       solver_failures = cnt.fail, stop_value = value, qp_fallbacks = cnt.hipo)
 end

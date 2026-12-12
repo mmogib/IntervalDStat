@@ -12,10 +12,10 @@
 #     T = 100 subset is nested in the T = 1000 one); set B with its top 20, 50 and 100 items (100
 #     is all of set B), and set B with individual 95% intervals. 15 data sets.
 #   Study P, the generator `synthetic_pairs`, one dial at a time around N = 100, cluster size 5,
-#     span 2, jitter 0, degree 3 and counts drawn from the SUSHI set B pair counts. 13 settings,
-#     seeds 101–105. Degree 0 and uniform counts are controls. N = 1000 measures cost only: the
-#     referee refuses its levels above 4·10⁶ dense entries (`:too_large`).
-# Starts, the same for the five methods: `zero` (every kink active), `+perm` (a random ranking,
+#     span 2, jitter 0, degree 3 and counts drawn from the SUSHI set B pair counts. 12 settings,
+#     seeds 101–105. Degree 0 and uniform counts are controls. The largest graphs have N = 300:
+#     for N = 1000 the referee refuses its levels above 4·10⁶ dense entries (`:too_large`).
+# Starts, the same for every method: `zero` (every kink active), `+perm` (a random ranking,
 # no kink active) and `blocks` (scores tied on random blocks of 5 objects), with the activity of
 # each checked exactly before any run. Each data set also gets one referee call at x = 0 (table
 # s40_start_checks). Where it passes at ε = 0, the `zero` runs are controls, shown apart in the
@@ -34,16 +34,17 @@
 # Usage:  cd jcode && julia --project=. scripts/s40_ranking.jl [flags]
 #   --quick      the seed 101 only, for the subsets of study R and the generator
 #   --study=R    one study only (R or P; default both)
-#   --cut=1      the runtime rule: N = 1000 runs the seeds 101–102. --cut=2: also the other P
-#                settings run the seeds 101–103. Default 0, all five seeds.
+#   --cut=1      the runtime rule: study P runs the seeds 101–103. Default 0, all five seeds.
 #   --force      run again the runs and the start checks already stored
 #   --summary    print the summary of the stored runs, then exit
-#   --export     write results/s40_runs.csv (one row per run) and results/s40_referee.csv (one
-#                row per run and ε level), both generators, then exit
-#   --db=PATH    use the database at PATH instead of results/experiments.db
+#   --export     write results/s40_runs.csv (one row per run), results/s40_referee.csv (one row per
+#                run and ε level) and results/s40_checkpoints.csv (the residual along each run),
+#                both generators, then exit
+#   --db=PATH    use the database at PATH instead of results/experiments_v2.db
 #
-# Output: tables results, history, referee, instances, s40_points and s40_start_checks in
-#         results/experiments.db, the console and results/logs/log_s40_ranking_<timestamp>.txt
+# Output: tables results, history, referee, checkpoints, instances, s40_points and
+#         s40_start_checks in results/experiments_v2.db, the console and
+#         results/logs/log_s40_ranking_<timestamp>.txt
 # ============================================================================
 
 push!(LOAD_PATH, joinpath(@__DIR__, "..", "src"))
@@ -63,7 +64,6 @@ const SAMPLER = "first T of randperm(MersenneTwister(seed), 5000)"
 const PERM_OFFSET = 10_000         # the start streams, apart from those of the data
 const BLOCK_OFFSET = 20_000
 const BLOCK_SIZE = 5
-const RISE_TOL = 1e-9              # rise: f₋ rose by more than RISE_TOL·(1 + |f₋(x⁰)|)
 const START_GROUPS = ("zero", "zero ctl", "+perm", "blocks")
 const GENERATORS = ("sushi_pairs", "synthetic_pairs")
 const EPS = Float64[Float64(ε) for ε in REFEREE_DEFAULTS.eps_list]
@@ -195,19 +195,18 @@ pset(label; N = 100, cluster_size = 5, span = 2.0, jitter_gap = 0.0, degree = 3,
     (study = "P", label = label, N = N, cluster_size = cluster_size, span = span,
      jitter_gap = jitter_gap, degree = degree, counts = counts, simultaneous = true)
 
-# The 13 settings of study P: the base, then one dial at a time.
+# The 12 settings of study P: the base, then one dial at a time.
 p_settings() = vcat([pset("base")],
-                    [pset("N=$N"; N = N) for N in (30, 300, 1000)],
+                    [pset("N=$N"; N = N) for N in (30, 300)],
                     [pset("cluster=$s"; cluster_size = s) for s in (1, 2, 3, 10)],
                     [pset("degree=$g"; degree = g) for g in (0, 10)],
                     [pset("uniform"; counts = :uniform), pset("span=20"; span = 20.0),
                      pset("jitter=0.1gap"; jitter_gap = 0.1)])
 
-# The seeds of a setting of P: all five, or as cut by the runtime rule, or 101 for a quick run.
+# The seeds of study P: all five, or three as cut by the runtime rule, or 101 for a quick run.
 function p_seeds(c, quick::Bool, cut::Int)
     quick && return SEEDS[1:1]
-    c.N == 1000 && cut >= 1 && return SEEDS[1:2]
-    c.N != 1000 && cut >= 2 && return SEEDS[1:3]
+    cut >= 1 && return SEEDS[1:3]
     return SEEDS
 end
 
@@ -425,21 +424,20 @@ function forecast_group(ins)
         return c.subset_seed == first(SEEDS) ? :R1 : :Rs
     end
     ins.seed == first(SEEDS) || return :Ps
-    return c.N == 1000 ? :P1L : :P1
+    return :P1
 end
 
-# T̂(n, n') = H + F + 5R₁ + n'P₁ + nP₁', with n seeds for N = 1000 and n' for the other P
-# settings, from the wall times of a quick run, the referee and the recording included.
+# T̂(n) = H + F + 5R₁ + nP₁, with n seeds for study P, from the wall times of a quick run, the
+# referee, the checkpoints and the recording included.
 function forecast(tee, times, total, skipped)
     t(k) = get(times, k, 0.0)
     H = total - sum(values(times); init = 0.0)
-    T(n, n2) = (H + t(:F) + 5t(:R1) + n2 * t(:P1) + n * t(:P1L)) / 3600
+    T(n) = (H + t(:F) + 5t(:R1) + n * t(:P1)) / 3600
     println(tee, "\n--- The runtime rule ---")
-    @printf(tee, "  Wall times: H %.0f s, F %.0f s, R₁ %.0f s, P₁ %.0f s, P₁' %.0f s.\n",
-            H, t(:F), t(:R1), t(:P1), t(:P1L))
-    @printf(tee, "  T̂(5, 5) = %.2f h, T̂(2, 5) = %.2f h, T̂(2, 3) = %.2f h.\n", T(5, 5),
-            T(2, 5), T(2, 3))
-    println(tee, "  If T̂(5, 5) > 10 h: --cut=1. If T̂(2, 5) > 10 h: --cut=2. If T̂(2, 3) > 10 h: ",
+    @printf(tee, "  Wall times: H %.0f s, F %.0f s, R₁ %.0f s, P₁ %.0f s.\n",
+            H, t(:F), t(:R1), t(:P1))
+    @printf(tee, "  T̂(5) = %.2f h, T̂(3) = %.2f h.\n", T(5), T(3))
+    println(tee, "  If T̂(5) > 10 h: --cut=1. If T̂(3) > 10 h: ",
             "decide before the run.")
     skipped > 0 && println(tee, "  Not a valid forecast: $skipped runs were already stored and ",
                            "skipped. Run the quick run on a new database.")
@@ -476,17 +474,6 @@ const _ROW = Printf.Format("  %-14s %-13s %-8s %3s %4s %4s %4s %4s %4s %4s %4s %
                            "%4s %4s %7s %-11s %-11s %4s %5s %7s %8s %8s %6s %8s %5s %5s\n")
 const _OWN = ("passed", "maxiter", "time_limit", "cell_cap")
 const _THRESHOLDS = (1e-4, 1e-6, 1e-8)
-
-# The final residual of a referee row, min(ρ₋, ρ₊)/scale, with ρ₊ only when its QP ended `ok`,
-# as in s30. `missing` when neither is available, which counts as above every threshold.
-function final_residual(x)
-    x === nothing && return missing
-    v = Float64[]
-    !ismissing(x.rho_minus) && isfinite(x.rho_minus) && push!(v, x.rho_minus)
-    isequal(x.rho_plus_status, "ok") && !ismissing(x.rho_plus) && isfinite(x.rho_plus) &&
-        push!(v, x.rho_plus)
-    return isempty(v) ? missing : minimum(v)
-end
 
 start_rows(db, name) = DataFrame(DBI.execute(db, """
     SELECT eps, passed, rho_plus_status, referee_complete FROM s40_start_checks
@@ -557,7 +544,7 @@ end
 
 # The rows of one data set or setting: one per method and start group. The `zero` runs of the data
 # sets whose x = 0 passes the referee at ε = 0 are the group "zero ctl".
-function summary_group(db, tee, label, insts, specs, tot)
+function summary_group(db, tee, label, insts, specs, tot, rows)
     census_line(db, tee, label, insts)
     runs = Dict(g => [] for g in START_GROUPS)
     for ins in insts
@@ -575,6 +562,9 @@ function summary_group(db, tee, label, insts, specs, tot)
         isempty(runs[g]) && continue
         h = config_identity(spec; maxiter = MAXITER, time_limit = TIME_LIMIT,
                             B_rule = B_RULE).hash
+        push!(rows, (label = label * " " * g, method = mlabel,
+                     runs = [(hash = h, problem = u.ins.p, init = u.label, x0 = u.x0, B = u.ins.B)
+                             for u in runs[g]]))
         R, F, L0 = DataFrame[], DataFrame[], Float64[]
         for u in runs[g]
             got = stored_run(db, h, u.ins.p, u.label)
@@ -645,6 +635,7 @@ function summary(db, tee, cfg)
     tot = Dict{Symbol,Any}(:notrun => 0, :other => 0, :noref => 0, :incomplete => 0,
                            :too_large => 0, :invalid => 0, :nopoint => 0,
                            :flags => Dict{String,Int}())
+    rows = []                                 # for `outcome_table`
     println(tee, "\n--- Summary (s40: κ = λ_L/36, B = 10κ, starts zero, +perm and blocks; ",
             cfg.quick ? "seed 101" : "seeds $(first(SEEDS))–$(last(SEEDS)), cut $(cfg.cut)",
             ") ---")
@@ -656,7 +647,7 @@ function summary(db, tee, cfg)
                       "dep", "pass∧dep", "unas", "iter", "time s", "LP", "QP", "LP/it",
                       "s/it", "|A|", "rank")
         for (label, items) in study_items(study, cfg.quick, cfg.cut)
-            summary_group(db, tee, label, [build(c, s) for (c, s) in items], specs, tot)
+            summary_group(db, tee, label, [build(c, s) for (c, s) in items], specs, tot, rows)
         end
     end
     fl = tot[:flags]
@@ -682,7 +673,8 @@ function summary(db, tee, cfg)
             "LP and QP calls, LPs and seconds per iteration, and |A| and rank at ε = 0. A run ",
             "that threw counts in N, other and the time only. zero ctl: the `zero` runs of the ",
             "data sets whose x = 0 passes at ε = 0, controls. Controls by design: degree=0 and ",
-            "uniform. N=1000 measures cost only. Per-level values: results/s40_referee.csv.")
+            "uniform. Per-level values: results/s40_referee.csv.")
+    outcome_table(db, tee, rows)
 end
 
 # ============================================================================
@@ -727,7 +719,7 @@ function main()
     all(in(("R", "P")), chosen) || error("--study needs R or P")
     c = value("--cut=")
     cut = c === nothing ? 0 : something(tryparse(Int, c), -1)
-    cut in 0:2 || error("--cut needs 0, 1 or 2")
+    cut in 0:1 || error("--cut needs 0 or 1")
     d = value("--db=")
     dbpath = d === nothing ? IntervalDStat.DB_PATH : d
     isempty(dbpath) && error("--db needs a path")
@@ -742,6 +734,7 @@ function main()
         if "--export" in ARGS
             export_both(db, tee, export_instance_runs_csv, "s40_runs.csv")
             export_both(db, tee, export_instance_referee_csv, "s40_referee.csv")
+            export_both(db, tee, export_checkpoints_csv, "s40_checkpoints.csv")
             return
         end
         if "--summary" in ARGS

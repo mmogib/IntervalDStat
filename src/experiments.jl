@@ -1,20 +1,21 @@
 # experiments.jl — the run harness shared by the experiment scripts
 #
 # The comparison of the numerical experiments (Section 6.1):
-# radius repair and four competitors, each with its own published stopping rule, from
+# radius repair and five competitors, each with its own stopping rule, from
 # the same starts, on the same data, under the same budget. After every run the common referee
 # judges the final point (referee.jl). The scripts build the instances and the starts. This file
 # runs one method from one start, and writes the result, its history and the referee rows.
 #
 # A method is a `MethodSpec`: its name, version, parameters and eps, whether it takes the problem
-# constant B, and its driver. `method_specs()` gives the five methods with their defaults, and
+# constant B, and its driver. `method_specs()` gives the six methods with their defaults, and
 # `with_params` gives a variant, for the sensitivity runs. A changed parameter is
 # brought to the type of its default, so that equal values give one hash. The parameters may not
 # use the keys that the harness passes or hashes itself.
 #
 # Identity in the database. A run is keyed by (config_hash, problem, dimension, init_point):
-#   - config_hash covers the method name, its version, its parameters, whether it takes B
-#     (`needs_B`), eps, maxiter, the time limit and `B_rule`, the label of the rule that gave B
+#   - config_hash covers the protocol version, the method name, its version, its parameters,
+#     whether it takes B (`needs_B`), eps, maxiter, the time limit and `B_rule`, the label of the
+#     rule that gave B
 #     (for example "generator" or "kappa_half");
 #   - problem is the instance name. The names of generated and application instances end with a
 #     fingerprint of their data. The registry problems are fixed by their names;
@@ -49,19 +50,30 @@
 #   - :skipped: the run is complete and `force` is false.
 # An InterruptException is not caught. A run is complete when its result row is present and its
 # referee rows are one per level of `REFEREE_DEFAULTS.eps_list`, from `REFEREE_VERSION`, with the
-# requested κ and the requested referee time limits. Otherwise it runs again,
+# requested κ and the requested referee time limits, and its checkpoint rows are all there (the
+# result row stores their number). Otherwise it runs again,
 # since the final point is not stored. A referee that ran out of time has still finished its
 # budgeted attempt: the run is complete, and its rows say `referee_complete = 0`. Running it again
 # with the same limits would repeat the same work, so a script that wants more raises the limits.
 # The evaluation counts of an :error row are not measured, and are 0.
 
-const EXPERIMENTS_VERSION = "1.5.0"     # 1.5.0: the methods, the referee and the harness measure
+const EXPERIMENTS_VERSION = "2.1.1"     # 2.1.1: the planted point is recognized by its
+                                        # fingerprint. 2.1.0: a run stored with another planted
+                                        # point is not complete.
+                                        # 2.0.0: `PROTOCOL_VERSION`, the checkpoints, the planted
+                                        # point and the weighted sum.
+                                        # 1.5.0: the methods, the referee and the harness measure
                                         # durations with `time_ns()`. 1.4.0: referee time
                                         # limits.
 const _WARMUP_REFEREE_TIME = 10.0       # the referee's limit per call in the warm-up, in seconds
 
+# The version of what is measured for a run besides the method itself: the referee at the final
+# point, the checkpoints along the run, and the columns stored. It is part of the configuration
+# hash, so a run measured by another protocol is another run.
+const PROTOCOL_VERSION = "2.0"
+
 # The keys that the harness passes or hashes itself. The parameters of a method may not use them.
-const _HARNESS_KEYS = (:B, :eps, :maxiter, :time_limit, :track, :B_rule, :needs_B)
+const _HARNESS_KEYS = (:B, :eps, :maxiter, :time_limit, :track, :B_rule, :needs_B, :protocol)
 
 # A label that enters the hash text: the method name, its version or the B rule.
 _label_ok(s::AbstractString) =
@@ -79,7 +91,8 @@ _param_norm(v) = v
     MethodSpec(name, version, params, eps, needs_B, solve)
 
 A method of the comparison. `params` is the NamedTuple that is both hashed and passed to `solve`.
-Its keys are identifiers other than `B`, `eps`, `maxiter`, `time_limit`, `track`, `B_rule` and
+Its keys are identifiers other than `B`, `eps`, `maxiter`, `time_limit`, `track`, `B_rule`,
+`protocol` and
 `needs_B`, which the harness passes or hashes itself. Its values are Bool, Int, finite Float64, a
 tuple of finite Float64 or `nothing`, with −0.0 stored as 0.0. `name` and `version` use only
 letters, digits and `_ . + -`, and they stand for `solve`: a spec with another driver needs
@@ -119,8 +132,9 @@ end
 """
     method_specs() -> Vector{MethodSpec}
 
-The five methods with their defaults, in the order of the tables: radius repair (`eps` 10⁻⁸),
-prox-linear on f₊ (γ = 1, `eps` 10⁻⁸), Mondal–Ghosh gH steepest descent (`eps` 10⁻⁸), sign-cell
+The six methods with their defaults, in the order of the tables: radius repair (`eps` 10⁻⁸),
+prox-linear on f₊ (γ = 1, `eps` 10⁻⁸), the weighted sum (prox-linear on m + w/2 = (f₋ + 3f₊)/4,
+`eps` 10⁻⁸), Mondal–Ghosh gH steepest descent (`eps` 10⁻⁸), sign-cell
 enumeration (`eps` 10⁻⁸), and Gebken–Peitz descent (Algorithm 4, `eps` 10⁻³). Each `eps` is the
 default of its driver, so each method keeps its own stopping rule.
 """
@@ -129,6 +143,8 @@ method_specs() = [
                radius_repair),
     MethodSpec("prox_linear", PROX_LINEAR_VERSION, PROX_LINEAR_DEFAULTS, 1e-8, true,
                prox_linear),
+    MethodSpec("weighted_sum", PROX_LINEAR_VERSION, merge(PROX_LINEAR_DEFAULTS, (gamma = 0.5,)),
+               1e-8, true, prox_linear),
     MethodSpec("gh_steepest", GH_STEEPEST_VERSION, GH_STEEPEST_DEFAULTS, 1e-8, false,
                gh_steepest_descent),
     MethodSpec("sign_cell", SIGN_CELL_VERSION, SIGN_CELL_DEFAULTS, 1e-8, true,
@@ -187,7 +203,8 @@ end
     config_identity(spec; maxiter, time_limit, B_rule) -> (hash, input, params)
 
 The configuration hash of a run of `spec`, from `make_config_hash`, with `needs_B`, the time
-limit (as Float64, finite and positive) and the B rule added to the hashed parameters.
+limit (as Float64, finite and positive), the B rule and `PROTOCOL_VERSION` added to the hashed
+parameters.
 `params` is the NamedTuple that was hashed. `B_rule` uses only letters, digits and
 `_ . + -`.
 """
@@ -197,7 +214,8 @@ function config_identity(spec::MethodSpec; maxiter::Int, time_limit::Real, B_rul
     maxiter >= 0 || throw(ArgumentError("need maxiter ≥ 0"))
     tl = Float64(time_limit)
     0 < tl < Inf || throw(ArgumentError("need a finite time_limit > 0"))
-    hp = merge(spec.params, (needs_B = spec.needs_B, time_limit = tl, B_rule = B_rule))
+    hp = merge(spec.params, (needs_B = spec.needs_B, time_limit = tl, B_rule = B_rule,
+                             protocol = PROTOCOL_VERSION))
     h, input = make_config_hash(spec.name, spec.version, hp, spec.eps, maxiter)
     return (hash = h, input = input, params = hp)
 end
@@ -277,6 +295,44 @@ function _referee_matches(db, hash::String, problem::String, dim::Int, init::Str
            all(v -> isequal(v, sl), r.referee_solve_limit)
 end
 
+# Whether the checkpoint rows of a run are all present: as many as its result row says.
+function _checkpoints_present(db, hash::String, problem::String, dim::Int, init::String)
+    key = (hash, problem, dim, init)
+    r = DBInterface.execute(db, """
+        SELECT n_checkpoints FROM results
+        WHERE config_hash=? AND problem=? AND dimension=? AND init_point=?
+    """, key) |> DataFrame
+    (nrow(r) == 1 && !ismissing(r.n_checkpoints[1])) || return false
+    c = DBInterface.execute(db, """
+        SELECT COUNT(*) AS c FROM checkpoints
+        WHERE config_hash=? AND problem=? AND dimension=? AND init_point=?
+    """, key) |> DataFrame
+    return c.c[1] == r.n_checkpoints[1]
+end
+
+# The values stored for a planted point x*: the distances ‖x⁰ − x*‖, ‖x̂ − x*‖ and the least one
+# along the tracked run, the endpoints at x*, and the fingerprint of x*.
+function _plant_values(p, x0, res::SolverResult, xstar)
+    xs = Vector{Float64}(xstar)
+    dist(x) = norm(x .- xs)
+    d0, d1 = dist(Vector{Float64}(x0)), dist(res.x)
+    dmin = minimum(h -> dist(h.x), res.history; init = min(d0, d1))
+    fl, fu = endpoints(p, xs)
+    return (dist_start = d0, dist_final = d1, dist_min = dmin, f_lower_star = fl,
+            f_upper_star = fu, xstar_hash = start_fingerprint(xs))
+end
+
+# Whether a run is stored with the planted point `xstar`, by its fingerprint. Nothing is checked
+# when no planted point is requested.
+function _plant_matches(db, hash::String, problem::String, dim::Int, init::String, xstar)
+    xstar === nothing && return true
+    r = DBInterface.execute(db, """
+        SELECT xstar_hash FROM results
+        WHERE config_hash=? AND problem=? AND dimension=? AND init_point=?
+    """, (hash, problem, dim, init)) |> DataFrame
+    return nrow(r) == 1 && isequal(r.xstar_hash[1], start_fingerprint(xstar))
+end
+
 """
     is_complete(db, config_hash, problem, dimension, init_point; kappa = nothing,
                 referee_time_limit, referee_solve_limit) -> Bool
@@ -292,11 +348,13 @@ is_complete(db, hash::String, problem::String, dim::Int, init::String; kappa = n
             referee_solve_limit::Real = REFEREE_DEFAULTS.solve_limit) =
     is_done(db, hash, problem, dim, init) &&
     _referee_matches(db, hash, problem, dim, init, kappa, referee_time_limit,
-                     referee_solve_limit)
+                     referee_solve_limit) &&
+    _checkpoints_present(db, hash, problem, dim, init)
 
 """
     run_and_record!(db, spec, p, x0, init; B, B_rule, maxiter, time_limit, run_id,
-                    kappa = nothing, force = false, referee_time_limit, referee_solve_limit)
+                    kappa = nothing, force = false, xstar = nothing, referee_time_limit,
+                    referee_solve_limit)
         -> (status, hash, result, report, error)
 
 Run `spec` on `p` from `x0`, the start labelled `init`, judge the final point with `referee`, and
@@ -311,18 +369,27 @@ the run is complete, and inside the write transaction, which then rolls back. `s
 - `:done`: the run returned and everything is written;
 - `:error`: the driver threw. The run is recorded at the start with the flag `:error`, the
   elapsed time and the endpoints at the start, and the referee judges the start;
-- `:referee_error`: the referee threw. The run is recorded without referee rows, so it runs again
+- `:referee_error`: the referee or the checkpoints threw. The run is recorded without the rows
+  that are missing, so it runs again
   on resume, and `report` is `nothing`.
 `error` holds the messages of the driver and the referee, which are also stored (`nothing` when
-neither threw). `kappa` goes to the referee, for problems whose f₊ is κ-strongly convex.
+neither threw). `kappa` goes to the referee, for problems whose f₊ is κ-strongly convex. `xstar`,
+if given, is the planted point of the problem: the distances to it at the start, at the end and
+at the closest iterate, the endpoints there and its fingerprint are stored with the result. A run
+stored without a planted point, or with another one, is run again. After the referee,
+the residual along the run is computed (`checkpoints`) and stored, outside the method's time.
 """
 function run_and_record!(db, spec::MethodSpec, p::IntervalCoefficientProblem,
                          x0::AbstractVector, init::String; B::Real, B_rule::String,
                          maxiter::Int, time_limit::Real, run_id::String, kappa = nothing,
-                         force::Bool = false,
+                         force::Bool = false, xstar = nothing,
                          referee_time_limit::Real = REFEREE_DEFAULTS.time_limit,
                          referee_solve_limit::Real = REFEREE_DEFAULTS.solve_limit)
     Bf = _check_inputs(p, x0, B, kappa, referee_time_limit, referee_solve_limit)
+    xstar === nothing || length(xstar) == p.n ||
+        throw(DimensionMismatch("xstar must have length n = $(p.n)"))
+    xstar === nothing || all(v -> isfinite(Float64(v)), xstar) ||
+        throw(ArgumentError("need a finite xstar in Float64"))
     id = config_identity(spec; maxiter = maxiter, time_limit = time_limit, B_rule = B_rule)
     xh = start_fingerprint(x0)
     ensure_config!(db, id.hash, spec.name, spec.version, id.params, spec.eps, maxiter, id.input)
@@ -332,7 +399,8 @@ function run_and_record!(db, spec::MethodSpec, p::IntervalCoefficientProblem,
             _check_stored(db, spec, id.hash, p, init, Bf, xh)
             is_complete(db, id.hash, p.name, p.n, init; kappa = kappa,
                         referee_time_limit = referee_time_limit,
-                        referee_solve_limit = referee_solve_limit)
+                        referee_solve_limit = referee_solve_limit) &&
+                _plant_matches(db, id.hash, p.name, p.n, init, xstar)
         end
         complete && return (status = :skipped, hash = id.hash, result = nothing,
                             report = nothing, error = nothing)
@@ -364,6 +432,17 @@ function run_and_record!(db, spec::MethodSpec, p::IntervalCoefficientProblem,
     end
     (msg !== nothing && rep !== nothing) && (res = at_start(rep.f_lower, rep.f_upper))
 
+    # After the run, and outside its time: the residual along the run, and the planted point.
+    cps = try
+        rep === nothing ? nothing : checkpoints(p, x0, res; B = Bf,
+                                                solve_limit = referee_solve_limit)
+    catch err
+        err isa InterruptException && rethrow()
+        rmsg = "checkpoints: " * sprint(showerror, err)
+        nothing
+    end
+    plant = xstar === nothing ? nothing : _plant_values(p, x0, res, xstar)
+
     parts = String[]
     msg === nothing || push!(parts, msg)
     rmsg === nothing || push!(parts, "referee: " * rmsg)
@@ -372,11 +451,15 @@ function run_and_record!(db, spec::MethodSpec, p::IntervalCoefficientProblem,
     _in_transaction(db; immediate = true) do
         force || _check_stored(db, spec, id.hash, p, init, Bf, xh)
         _write_result_rows!(db, id.hash, p.name, p.n, init, run_id, res; B = Bf, x0_hash = xh,
-                            error = emsg, harness = EXPERIMENTS_VERSION)
+                            error = emsg, harness = EXPERIMENTS_VERSION,
+                            protocol = PROTOCOL_VERSION, plant = plant,
+                            n_checkpoints = cps === nothing ? nothing : length(cps))
         _replace_history_rows!(db, id.hash, p.name, p.n, init, res.history)
         rep === nothing || _replace_referee_rows!(db, id.hash, p.name, p.n, init, rep)
+        cps === nothing || _replace_checkpoint_rows!(db, id.hash, p.name, p.n, init, cps)
     end
-    status = rep === nothing ? :referee_error : msg === nothing ? :done : :error
+    status = (rep === nothing || cps === nothing) ? :referee_error :
+             msg === nothing ? :done : :error
     return (status = status, hash = id.hash, result = res, report = rep, error = emsg)
 end
 

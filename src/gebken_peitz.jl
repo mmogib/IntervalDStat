@@ -63,8 +63,9 @@
 #     where the columns of Ξ are the elements of W and Ξ̂ = Ξ/2^e, 2^e ≤ max|Ξ_ij| < 2^(e+1).
 #     Every matrix entry passed is below 2 in size, the right sides are 0 and 1, and the only
 #     bounds are λ ≥ 0, so HiGHS never refuses the model for its input limits. Entries of size
-#     10⁻¹² or less are set to zero (`small_matrix_value`), and HiGHS adds 10⁻⁷ to every diagonal
-#     entry of the Hessian, λ included, and solves to its tolerances. v is not HiGHS's û: it is
+#     10⁻¹² or less are set to zero (`small_matrix_value`). The QP policy of the check is used
+#     (`_policy_qp`): the active-set solver, capped, then HiPO. The first adds 10⁻¹² to every diagonal
+#     entry of the Hessian, λ included. Both solve to HiGHS's tolerances. v is not HiGHS's û: it is
 #     −Ξλ̃, recomputed from the returned weights clamped at 0 and divided by their sum, so v lies
 #     in −conv(W) up to rounding. It approximates the least-norm element of −conv(W), subject to
 #     the deleted entries, the regularization, the solver's tolerances and rounding, and no
@@ -94,7 +95,7 @@
 # and at the start of every trial of the line search. A call that started may finish, and its
 # result is used. Endpoints evaluated only for reporting are outside the budget.
 
-const GEBKEN_PEITZ_VERSION  = "1.0.1"
+const GEBKEN_PEITZ_VERSION  = "1.1.0"    # 1.1.0: the QP policy of the check
 const GEBKEN_PEITZ_DEFAULTS = (radii = (0.1, 0.01, 0.001), c = 0.25, t0 = nothing,
                                max_bisect = 64, max_inner = 1000)
 
@@ -112,8 +113,8 @@ end
 
 # The QP of Algorithm 2, step 2, for the columns of Ξ (header). Returns (status, v̂, e) with
 # v = 2^e v̂. status is :ok; :zero for Ξ = 0, with v̂ = 0 and no solve; :no_time when no solve
-# started; :bad_weights; or the solver status (`_status`).
-function _gp_minnorm(Ξ::Matrix{Float64}, deadline::Real)
+# started; :bad_weights; or the status of `_policy_qp`.
+function _gp_minnorm(Ξ::Matrix{Float64}, deadline::Real, counter = nothing)
     n, m = size(Ξ)
     mx = _maxabs(Ξ)
     mx == 0 && return (:zero, zeros(n), 0)
@@ -121,19 +122,15 @@ function _gp_minnorm(Ξ::Matrix{Float64}, deadline::Real)
     Ξh = ldexp.(Ξ, -e)                       # entries in (−2, 2), exact unless one underflows
     H = [abs(c) <= _QP_SMALL ? 0.0 : c for c in Ξh]
     _expired(deadline) && return (:no_time, zeros(n), e)
-    model = Model(HiGHS.Optimizer)
-    set_silent(model)
-    set_attribute(model, "small_matrix_value", _QP_SMALL)
-    set_attribute(model, "qp_regularization_value", _QP_REG)
-    @variable(model, uh[1:n])
-    @variable(model, λ[1:m] >= 0)
-    @constraint(model, uh .+ H * λ .== 0)
-    @constraint(model, sum(λ) == 1)
-    @objective(model, Min, 0.5 * sum(uh[i]^2 for i in 1:n))
-    _set_deadline!(model, deadline) || return (:no_time, zeros(n), e)
-    optimize!(model)
-    st = termination_status(model)
-    st == MOI.OPTIMAL || return (_status(st), zeros(n), e)
+    model, λ, st = _policy_qp(deadline; small = _QP_SMALL, counter = counter) do model
+        @variable(model, uh[1:n])
+        @variable(model, λ[1:m] >= 0)
+        @constraint(model, uh .+ H * λ .== 0)
+        @constraint(model, sum(λ) == 1)
+        @objective(model, Min, 0.5 * sum(uh[i]^2 for i in 1:n))
+        λ
+    end
+    st == :ok || return (st, zeros(n), e)
     w = max.(value.(λ), 0.0)
     sw = sum(w)
     (isfinite(sw) && sw > 0) || return (:bad_weights, zeros(n), e)
@@ -290,12 +287,11 @@ function gebken_peitz_descent(p::IntervalCoefficientProblem, x0::AbstractVector;
         outcome = :none
         v, nv, τ, xε, gε = Float64[], 0.0, 0.0, x, (0.0, 0.0)
         for l in 1:mi
-            st, vh, e = _gp_minnorm(W, deadline)
+            st, vh, e = _gp_minnorm(W, deadline, cnt)
             if st == :no_time
                 outcome = :time_limit
                 break
             end
-            st == :zero || (cnt.qp += 1)
             if st == :time_limit
                 outcome = :time_limit
                 break
@@ -433,5 +429,5 @@ function gebken_peitz_descent(p::IntervalCoefficientProblem, x0::AbstractVector;
                        cpu_time = elapsed_since(c0), x = x, flag = flag, history = history,
                        f_lower = fl_end, f_upper = fu_end, grad_evals = grad_evals,
                        lp_calls = 0, qp_calls = cnt.qp, scan_calls = cnt.scan,
-                       solver_failures = cnt.fail, stop_value = value)
+                       solver_failures = cnt.fail, stop_value = value, qp_fallbacks = cnt.hipo)
 end

@@ -26,9 +26,9 @@
 #   --force      recompute the rows already stored
 #   --summary    print the summary of the stored rows, then exit
 #   --export     write results/s10_stat_tests.csv, then exit
-#   --db=PATH    use the database at PATH instead of results/experiments.db
+#   --db=PATH    use the database at PATH instead of results/experiments_v2.db
 #
-# Output: table `stat_tests` in results/experiments.db, the console and
+# Output: table `stat_tests` in results/experiments_v2.db, the console and
 #         results/logs/log_s10_stationarity_test_<timestamp>.txt
 # ============================================================================
 

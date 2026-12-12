@@ -4,13 +4,17 @@
 #
 # The methods on `synthetic_problem`, whose planted point x* is LU d-stationary with |A| active
 # kinks.
-#   Study A, size and kinks: n ∈ {5, 20, 50}, |A| ∈ {⌈n/2⌉, n, 2n}, K = 3n, at the base values
-#     (convex, γ = 1/2, C = 1, rank min(n, |A|), δ = 1). The five methods of `method_specs()`.
-#   Study B, one dial at a time: n = 10, K = 30, |A| = 10, the base values, and one of γ ∈ {0, 1},
-#     C ∈ {0, 0.1, 10}, rank ∈ {1, 2}, the nonconvex stratum or δ ∈ {0.1, 10}. The five methods.
-#   Study S, the sensitivity variants, on the base setting of B.
+#   Study A, size: n ∈ {5, 20, 50}, |A| = n, K = 3n, at the base values
+#     (convex, γ = 1/2, C = 1, rank n, δ = 1). The methods of `method_specs()`.
+#   Study B, one dial at a time: n = 10, K = 30, |A| = 10, the base values, and one of
+#     γ ∈ {0, 3/4, 1} (the weight for which x* minimizes m + γw: the weighted sum and prox-linear
+#     on f₊ match γ = 1/2 and γ = 1),
+#     C ∈ {0, 0.1, 10}, rank ∈ {1, 2}, the nonconvex stratum or δ ∈ {0.1, 10}. The same methods.
+#   Study S, the sensitivity variants, on the base setting of B. One of them continues the radii of
+#     Gebken–Peitz down to 10⁻⁸, with the tolerance 10⁻⁸ of the other methods. Its own stop at the
+#     radii of the source is a stop for the radius 10⁻³, not for the point.
 #   Study K, starts on the kinks: n = 10, affine φ_k (C = 0), all K active at x*, rank ρ ∈ {2, 5}
-#     and K ∈ {5, 10, 20, 40}. The five methods. A control: it backs starts on dependent kinks
+#     and K ∈ {5, 10, 20, 40}. The same methods. A control: it backs starts on dependent kinks
 #     and the cost of enumeration there, not final stationarity at kinks.
 # Each setting of A, B and S has the seeds 101–110 and the starts x* ± δ·dir, labelled "+1dir",
 # "-0.1dir". The start distance does not enter the data, so the settings δ = 0.1 and 10 of B use
@@ -28,11 +32,12 @@
 #   --study=A    one study only (A, B, S or K; default all four)
 #   --force      run again the runs already stored
 #   --summary    print the summary of the stored runs, then exit
-#   --export     write results/s30_runs.csv (one row per run) and results/s30_referee.csv (one
-#                row per run and ε level), then exit
-#   --db=PATH    use the database at PATH instead of results/experiments.db
+#   --export     write results/s30_runs.csv (one row per run), results/s30_referee.csv (one
+#                row per run and ε level) and results/s30_checkpoints.csv (the residual along
+#                every run), then exit
+#   --db=PATH    use the database at PATH instead of results/experiments_v2.db
 #
-# Output: tables results, history, referee and instances in results/experiments.db, the console
+# Output: tables results, history, referee and instances in results/experiments_v2.db, the console
 #         and results/logs/log_s30_synthetic_benchmark_<timestamp>.txt
 # ============================================================================
 
@@ -53,13 +58,13 @@ setting(label, n, K, nA, rank; gamma = 0.5, curvature = 1.0, nonconvex = false, 
     (label = label, n = n, K = K, nA = nA, rank = rank, gamma = gamma, curvature = curvature,
      nonconvex = nonconvex, delta = delta, start = start)
 
-settings_A() = [setting("n=$n |A|=$a", n, 3n, a, min(n, a))
-                for n in (5, 20, 50) for a in (cld(n, 2), n, 2n)]
+settings_A() = [setting("n=$n", n, 3n, n, n) for n in (5, 20, 50)]
 
 const BASE_B = setting("base", 10, 30, 10, 10)
 
 settings_B() = vcat([BASE_B],
-                    [setting(@sprintf("γ=%g", g), 10, 30, 10, 10; gamma = g) for g in (0.0, 1.0)],
+                    [setting(@sprintf("γ=%g", g), 10, 30, 10, 10; gamma = g)
+                     for g in (0.0, 0.75, 1.0)],
                     [setting(@sprintf("C=%g", c), 10, 30, 10, 10; curvature = c)
                      for c in (0.0, 0.1, 10.0)],
                     [setting("rank=$r", 10, 30, 10, r) for r in (1, 2)],
@@ -71,12 +76,13 @@ settings_B() = vcat([BASE_B],
 settings_K() = [setting("ρ=$ρ K=$K", 10, K, K, ρ; curvature = 0.0, start = :null)
                 for ρ in (2, 5) for K in (5, 10, 20, 40)]
 
-# The methods as (label, spec): the five defaults, or the variants of study S.
+# The methods as (label, spec): the defaults, or the variants of study S.
 defaults() = [(s.name, s) for s in method_specs()]
 
 function variants()
     s = Dict(sp.name => sp for sp in method_specs())
-    return [("prox_linear γ=1/2", with_params(s["prox_linear"]; gamma = 0.5)),
+    return [("gebken_peitz radii→1e-8", with_params(s["gebken_peitz"]; eps = 1e-8,
+                                                    radii = Tuple(10.0 .^ (-1:-1:-8)))),
             ("gebken_peitz alg3", with_params(s["gebken_peitz"]; radii = (1e-3,))),
             ("gebken_peitz eps=1e-6", with_params(s["gebken_peitz"]; eps = 1e-6)),
             ("radius_repair act=0", with_params(s["radius_repair"]; eps_act = 0.0)),
@@ -85,7 +91,7 @@ function variants()
             ("sign_cell act=1e-8", with_params(s["sign_cell"]; eps_act = 1e-8))]
 end
 
-studies() = [("A", "size and kinks", settings_A(), defaults()),
+studies() = [("A", "size", settings_A(), defaults()),
              ("B", "one dial at a time", settings_B(), defaults()),
              ("S", "sensitivity variants", [BASE_B], variants()),
              ("K", "starts on the kinks", settings_K(), defaults())]
@@ -129,14 +135,14 @@ function run_study!(db, tee, study, settings, specs, seeds, force::Bool, run_id:
         for (label, x0) in starts(sp, c), (mlabel, spec) in specs
             out = run_and_record!(db, spec, p, x0, label; B = sp.B, B_rule = B_RULE,
                                   maxiter = MAXITER, time_limit = TIME_LIMIT, run_id = run_id,
-                                  force = force)
+                                  force = force, xstar = sp.plant.x)
             if out.status == :skipped
-                @printf(tee, "  %s %-12s %4d %-8s %-22s stored\n", study, c.label, seed, label,
+                @printf(tee, "  %s %-12s %4d %-8s %-23s stored\n", study, c.label, seed, label,
                         mlabel)
                 continue
             end
             r = out.result
-            @printf(tee, "  %s %-12s %4d %-8s %-22s %-17s %5d it %8.2f s  ref0 %-3s (%s)\n",
+            @printf(tee, "  %s %-12s %4d %-8s %-23s %-17s %5d it %8.2f s  ref0 %-3s (%s)\n",
                     study, c.label, seed, label, mlabel, string(r.flag), r.iterations,
                     r.cpu_time, out.report === nothing ? "—" : yesno(passed0(out.report)),
                     string(out.status))
@@ -149,21 +155,10 @@ end
 show_or_dash(v, fmt) = v === nothing ? "—" : Printf.format(Printf.Format(fmt), v)
 med(v) = (w = collect(skipmissing(v)); isempty(w) ? nothing : median(w))
 
-const _ROW = Printf.Format("  %-12s %-22s %3s %4s %4s %4s %4s %4s %4s %4s %4s %5s %4s %4s " *
+const _ROW = Printf.Format("  %-12s %-23s %3s %4s %4s %4s %4s %4s %4s %4s %4s %4s %5s %4s " *
                            "%7s %8s %8s %8s %5s %5s\n")
 const _OWN = ("passed", "maxiter", "time_limit")
 const _THRESHOLDS = (1e-4, 1e-6, 1e-8)
-
-# The final residual of a referee row, min(ρ₋, ρ₊)/scale, with ρ₊ only when its QP ended `ok`.
-# `missing` when neither is available, which counts as above every threshold.
-function final_residual(x)
-    x === nothing && return missing
-    v = Float64[]
-    !ismissing(x.rho_minus) && isfinite(x.rho_minus) && push!(v, x.rho_minus)
-    isequal(x.rho_plus_status, "ok") && !ismissing(x.rho_plus) && isfinite(x.rho_plus) &&
-        push!(v, x.rho_plus)
-    return isempty(v) ? missing : minimum(v)
-end
 
 # The distinct hyperplanes among the active kinks: the rows of G up to a nonzero factor, compared
 # exactly, since their entries are multiples of 1/4.
@@ -202,11 +197,11 @@ function summary_study(db, tee, study, title, settings, specs)
     w = "WHERE config_hash=? AND problem=? AND dimension=? AND init_point=?"
     println(tee, "\n  Study $study, $title")
     any(c -> c.start == :null, settings) && start_census(tee, settings)
-    Printf.format(tee, _ROW, "setting", "method", "N", "ref0", "refε", "r-4", "r-6", "r-8",
-                  "stop", "cap", "time", "other", "LU", "rise", "iter", "time s", "LP", "QP",
-                  "|A|", "rank")
+    Printf.format(tee, _ROW, "setting", "method", "N", "ref0", "ref6", "refε", "r-4", "r-6", "r-8",
+                  "stop", "cap", "time", "other", "LU", "iter", "time s", "LP", "QP", "|A|", "rank")
     notrun = other = incomplete = noref = 0
     flags = Dict{String,Int}()
+    rows = []                                 # for `outcome_table`
     for c in settings
         runs = []
         for seed in SEEDS
@@ -216,6 +211,9 @@ function summary_study(db, tee, study, title, settings, specs)
         for (mlabel, spec) in specs
             h = config_identity(spec; maxiter = MAXITER, time_limit = TIME_LIMIT,
                                 B_rule = B_RULE).hash
+            push!(rows, (label = c.label, method = mlabel,
+                         runs = [(hash = h, problem = sp.problem, init = label, x0 = x0, B = sp.B)
+                                 for (sp, label, x0) in runs]))
             R = DataFrame[]
             F = DataFrame[]
             for (sp, label, x0) in runs
@@ -224,7 +222,7 @@ function summary_study(db, tee, study, title, settings, specs)
                     r = q("SELECT flag, iterations, cpu_time, lp_calls, qp_calls, B, x0_hash " *
                           "FROM results $w", key)
                     f = q("SELECT eps, passed, nactive, active_rank, lu_improves, " *
-                          "rise_lower_step, referee_complete, rho_minus, rho_plus, " *
+                          "referee_complete, rho_minus, rho_plus, " *
                           "rho_plus_status FROM referee $w ORDER BY eps", key)
                     (r = r, f = f)
                 end
@@ -248,21 +246,22 @@ function summary_study(db, tee, study, title, settings, specs)
             at0(col) = [x === nothing ? missing : x[col] for x in z]
             yes(v) = count(x -> isequal(x, 1), v)
             ref0 = yes(at0(:passed))
+            ref6 = count(f -> any(x -> isequal(x.eps, 1e-6) && isequal(x.passed, 1), eachrow(f)),
+                         Fk)
             refe = count(f -> any(x -> isequal(x, 1), f.passed), Fk)
             incomplete += count(f -> any(x -> !isequal(x, 1), f.referee_complete), F)
             noref += count(f -> nrow(f) == 0, F)
             for fl in r.flag
                 fl in _OWN || (flags[fl] = get(flags, fl, 0) + 1)
             end
-            rise = count(v -> !ismissing(v) && v > 0, at0(:rise_lower_step))
             res0 = [final_residual(x) for x in z]
             below = [string(count(v -> !ismissing(v) && v <= t, res0)) for t in _THRESHOLDS]
-            Printf.format(tee, _ROW, c.label, mlabel, string(nrow(r)), string(ref0),
+            Printf.format(tee, _ROW, c.label, mlabel, string(nrow(r)), string(ref0), string(ref6),
                           string(refe), below..., string(count(==("passed"), r.flag)),
                           string(count(==("maxiter"), r.flag)),
                           string(count(==("time_limit"), r.flag)),
                           string(count(fl -> !(fl in _OWN), r.flag)),
-                          string(yes(at0(:lu_improves))), string(rise),
+                          string(yes(at0(:lu_improves))),
                           show_or_dash(med(rk.iterations), "%.0f"),
                           show_or_dash(med(r.cpu_time), "%.3g"),
                           show_or_dash(med(rk.lp_calls), "%.0f"),
@@ -276,6 +275,7 @@ function summary_study(db, tee, study, title, settings, specs)
     println(tee, "  Runs not stored: $notrun. Stored with another B or start: $other. ",
             "Without referee rows (the referee threw): $noref. Referee reports out of time: ",
             "$incomplete. Other flags: $others.")
+    outcome_table(db, tee, rows)
 end
 
 function summary(db, tee)
@@ -285,13 +285,14 @@ function summary(db, tee)
         summary_study(db, tee, study, title, settings, specs)
     end
     println(tee, "\n  N: runs stored, of 20 per setting and method. ref0: the referee passes the ",
-            "final point at ε = 0. refε: at some ε of $(REFEREE_DEFAULTS.eps_list). r-4, r-6, ",
+            "final point at ε = 0. ref6: at ε = 1e-6. refε: at some ε of ",
+            "$(REFEREE_DEFAULTS.eps_list). r-4, r-6, ",
             "r-8: the final residual at ε = 0, min(ρ₋, ρ₊)/scale with ρ₊ only when its QP ended ",
             "ok, is at most 1e-4, 1e-6, 1e-8; a missing residual counts as above. stop: the ",
             "method's own stop (`passed`). cap: $MAXITER iterations. time: $TIME_LIMIT s. ",
             "other: any other flag, error included. LU: neither endpoint is higher at the end ",
-            "than at the start, and one is lower. rise: f₋ rose at some step. Medians: ",
-            "iterations, time, LP and QP calls, and the active kinks and their rank at the ",
+            "than at the start, and one is lower. Medians: iterations, time, LP and QP calls, ",
+            "and the active kinks and their rank at the ",
             "final point at ε = 0 (referee). A run that threw counts in N, other and the time ",
             "only. Study K: the starts lie on every kink, a control (sign-cell out of time with ",
             "no QP: interrupted while pruning). Per-level residuals: results/s30_referee.csv.")
@@ -320,6 +321,9 @@ function main()
             println(tee, "Exported $n rows to $path")
             path = joinpath(IntervalDStat.JCODE_ROOT, "results", "s30_referee.csv")
             n = export_instance_referee_csv(db, path; generator = "synthetic_problem")
+            println(tee, "Exported $n rows to $path")
+            path = joinpath(IntervalDStat.JCODE_ROOT, "results", "s30_checkpoints.csv")
+            n = export_checkpoints_csv(db, path; generator = "synthetic_problem")
             println(tee, "Exported $n rows to $path")
             return
         end

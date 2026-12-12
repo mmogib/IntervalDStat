@@ -3,7 +3,7 @@
 # ============================================================================
 #
 # A sanity check before the long experiments.
-#   Part 1: the five methods of `method_specs()` run on the registry problems and on one small
+#   Part 1: the six methods of `method_specs()` run on the registry problems and on one small
 #           instance of each generator and application, after a warm-up on the same instances,
 #           and the referee judges every final point. A run fails on an exception, the flag
 #           :error or :numerical_failure, a flag that no driver documents, or a final point or
@@ -11,10 +11,10 @@
 #           stop, and is noted, as is a referee that ran out of time. Convergence is not
 #           required, since each method keeps its own stopping rule. The NIST and SUSHI instances
 #           are skipped when their data files are missing.
-#   Part 2: configuration identity. The five methods have distinct hashes, and each parameter,
+#   Part 2: configuration identity. The six methods have distinct hashes, and each parameter,
 #           eps, maxiter, the time limit, the B rule and the version change the hash.
 #   Part 3: the database round trip in a temporary database: run and record, skip, force.
-# Nothing is written to results/experiments.db.
+# Nothing is written to results/experiments_v2.db.
 #
 # Usage:  cd jcode && julia --project=. scripts/s01_smoke_test.jl [--verbose]
 #   --verbose   print the referee levels of every run

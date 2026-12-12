@@ -2,7 +2,7 @@
 # s20: The illustrations on the paper's examples, n ≤ 2 (Section 6.3), data only
 # ============================================================================
 #
-# The five methods of `method_specs()`, with their defaults, from the points that the paper
+# The methods of `method_specs()`, with their defaults, from the points that the paper
 # discusses.
 #   - spurious_clarke_2d (the example of a spurious Clarke-critical point, Section 3) from x = 0,
 #     endpoint-Clarke-critical but not LU d-stationary;
@@ -11,7 +11,8 @@
 #     d-stationarity (Section 4.1), and from x = 0, which is not LU d-stationary;
 #   - mondal_ghosh_2d (the example of Section 1 on the Mondal–Ghosh method, with a ridge,
 #     problems.jl) from x = 0, where the subproblem value of that method is zero while
-#     d = (−1, 1) lowers both endpoints.
+#     d = (−1, 1) lowers both endpoints. The weighted sum is not run here: its steps can leave the
+#     sublevel set of f₊ on which B = 4 is valid, and no global B exists for this problem.
 # Every run goes through the run harness, so the referee judges its final point, and its iterates
 # go to the table `paths` for the figures of s70, which also draws the contours from the problems.
 # The summary gives, per run, the flag, the iterations, the endpoints at the start and at the end,
@@ -24,9 +25,9 @@
 #   --force      run again the runs already stored
 #   --summary    print the summary of the stored runs, then exit
 #   --export     write results/s20_paths.csv, then exit
-#   --db=PATH    use the database at PATH instead of results/experiments.db
+#   --db=PATH    use the database at PATH instead of results/experiments_v2.db
 #
-# Output: tables results, history, referee and paths in results/experiments.db, the console and
+# Output: tables results, history, referee and paths in results/experiments_v2.db, the console and
 #         results/logs/log_s20_illustrations_<timestamp>.txt
 # ============================================================================
 
@@ -39,15 +40,19 @@ const TIME_LIMIT = 60.0            # seconds per run
 const FLAGS = ("--force", "--summary", "--export")
 
 # The instances: the problem, B with the label of its rule, and the starts as (label, point).
-# Any B > 0 is valid for affine data, and B = 4 for mondal_ghosh_2d from x = 0 (problems.jl).
+# Any B > 0 is valid for affine data, and B = 4 for mondal_ghosh_2d from x = 0 (problems.jl), on
+# the sublevel set of f₊ only (`global_B = false`).
 instances() = [
-    (problem = get_problem("spurious_clarke_2d"), B = 1.0, B_rule = "unit",
+    (problem = get_problem("spurious_clarke_2d"), B = 1.0, B_rule = "unit", global_B = true,
      starts = [("x=0", [0.0, 0.0])]),
-    (problem = get_problem("not_closed_1d"), B = 1.0, B_rule = "unit",
+    (problem = get_problem("not_closed_1d"), B = 1.0, B_rule = "unit", global_B = true,
      starts = [("x=-1", [-1.0]), ("x=0", [0.0])]),
-    (problem = get_problem("mondal_ghosh_2d"), B = 4.0, B_rule = "analytic",
+    (problem = get_problem("mondal_ghosh_2d"), B = 4.0, B_rule = "analytic", global_B = false,
      starts = [("x=0", [0.0, 0.0])]),
 ]
+
+# The methods run on an instance. The weighted sum needs a global B.
+methods_for(ins) = [s for s in method_specs() if ins.global_B || s.name != "weighted_sum"]
 
 run_hash(spec, ins) =
     config_identity(spec; maxiter = MAXITER, time_limit = TIME_LIMIT, B_rule = ins.B_rule).hash
@@ -58,7 +63,7 @@ run_hash(spec, ins) =
 # its iterates are stored nowhere else. Returns the count of those.
 function run_all!(db, tee, force::Bool, run_id::String)
     nopath = 0
-    for ins in instances(), (label, x0) in ins.starts, spec in method_specs()
+    for ins in instances(), (label, x0) in ins.starts, spec in methods_for(ins)
         p = ins.problem
         out = run_and_record!(db, spec, p, x0, label; B = ins.B, B_rule = ins.B_rule,
                               maxiter = MAXITER, time_limit = TIME_LIMIT, run_id = run_id,
@@ -115,7 +120,7 @@ function summary(db, tee)
                   "f₊ start", "f₋ end", "f₊ end", "ref0", "ref ε", "res", "LU", "rise f₋",
                   "rise f₊")
     incomplete = nopath = other = 0
-    for ins in instances(), (label, x0) in ins.starts, spec in method_specs()
+    for ins in instances(), (label, x0) in ins.starts, spec in methods_for(ins)
         p = ins.problem
         key = (run_hash(spec, ins), p.name, p.n, label)
         # One read transaction per run, so that its rows belong together.
@@ -193,8 +198,10 @@ function main()
                 "s per solve. Database $dbpath.")
         println(tee, "=" ^ 78)
         println(tee, "  Warm-up (3 iterations per method, not stored):")
-        warmup!(method_specs(), [(problem = i.problem, B = i.B, kappa = nothing)
-                                 for i in instances()]; io = tee)
+        for ins in instances()               # the methods of the runs only (`methods_for`)
+            warmup!(methods_for(ins), [(problem = ins.problem, B = ins.B, kappa = nothing)];
+                    io = tee)
+        end
         run_id = "s20-" * Dates.format(now(), "yyyymmdd-HHMMSS")
         println(tee, "\n--- Runs ---")
         run_all!(db, tee, force, run_id)

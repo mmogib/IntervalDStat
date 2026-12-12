@@ -31,9 +31,29 @@
 #     Proposition 3.3 bounds min_j ‖G_t(x_j)‖. The run stops at x, without taking the last step.
 #     In floating point ‖G_t(x)‖/N is replaced by the upper bound described below. N is computed
 #     by `norm`, as the common referee computes it, so that both use the same number.
-#   - The subproblem is solved by HiGHS as a convex QP, to its default tolerances, where the paper
-#     assumes exact solves. No safeguard is added: function values are never evaluated, so in
-#     floating point F can rise by the solver error. The referee records what happened.
+#   - Closed form. Let d be the step that keeps every kink on its current side,
+#     d = −(a + γ Σ_k sign(b_k) r_k g_k)/B. When it crosses no kink it is the exact minimizer, and
+#     no QP is solved (`_pl_smooth`). So at a point without kinks nearby the method's stop does not
+#     depend on a solver.
+#   - Otherwise the subproblem is solved as a convex QP by the QP policy of the check
+#     (`_policy_qp`): the active-set solver of HiGHS with regularization 10⁻¹², capped, then HiPO,
+#     both to HiGHS's tolerances, where the paper assumes exact solves. No safeguard is added:
+#     function values are never evaluated, so in floating point F can rise by the solver error.
+#     The referee records what happened.
+#   - A small step from the solver does not show that the exact step is small. So the stopping value
+#     after a QP is the larger of the upper bound described below and the residual at x itself,
+#     ‖a + γ Σ_k y_k r_k g_k‖/N, where y_k is the solver's multiplier for the kinks within the
+#     larger of the activity distance of the check and the step length eps·N/B that the stop
+#     accepts, and sign(b_k) for the others (`_pl_residual`). Both are 0 at a stationary point for
+#     exact solves. Without multipliers the value is Inf. The residual is a safeguard, not a
+#     certificate: it treats the kinks within that distance as active, which is a slightly larger
+#     model than that of the check, and no bound on the error of the solver enters it. The common
+#     check judges every final point in any case.
+#   - Refinement. The active-set solver stops when the objective gains too little: in the units
+#     below it returns u = 0 for steps up to about 10⁻⁵, far above eps = 10⁻⁸. So when its step is
+#     within the stop, or does not move x, while the residual is above eps, the subproblem is solved
+#     once more with N replaced by the residual (times N) in the choice of δ. The step sought is
+#     then of unit size. The run goes on with the result of the second solve.
 #
 # The QP is solved in scaled variables.
 # HiGHS treats a cost or bound of size 10²⁰ or more as infinite and a
@@ -41,8 +61,8 @@
 # allowed value, 10⁻¹². HiGHS also adds λ = `qp_regularization_value` to every diagonal entry of
 # the Hessian, after writing an explicit zero on the diagonal of each variable that has none,
 # here the epigraph variables z below. So it solves the subproblem with (1 + λ)‖u‖²/2 + λ‖z‖²/2
-# in place of ‖u‖²/2. λ is set explicitly to its default 10⁻⁷: with λ = 0 the Hessian is singular
-# in z, and four ordinary test cases failed. Its effect is bounded below (step 1).
+# in place of ‖u‖²/2. λ is 10⁻¹² in the active-set attempt, as in the check. Its effect is
+# bounded below (step 1), and the bound also holds for HiPO, which solves the QP without it.
 #   - The step is written d = δu, with δ the power of two in (N/(2B), N/B], where N is the scale
 #     of the stopping rule. Then B‖d‖/N = (Bδ/N)‖u‖ with Bδ/N ∈ (1/2, 1], so u is measured in the
 #     units of the stopping test.
@@ -107,20 +127,21 @@
 #      error of at most about (n/2 + 3)·2⁻⁵³ with the division and the product. From 32 entries
 #      it calls BLAS `nrm2`, whose relative error is assumed to be at most 2n·2⁻⁵³ on such a
 #      vector. μ is formed from sums of at most max(n, K) moduli, in any order, and for μ ≤ 1/2
-#      its rounding moves 1/(1 − μ) by a relative error of order (n + K)·2⁻⁵³. The result is multiplied by Bδ/N
-#      and by 1 + 8(n + K + 8)·2⁻⁵³, which covers this rounding and the rounding in computing the
-#      other bounds.
+#      its rounding moves 1/(1 − μ) by a relative error of order (n + K)·2⁻⁵³. The result is
+#      multiplied by Bδ/N and by 1 + 8(n + K + 8)·2⁻⁵³, which covers this rounding and the
+#      rounding in computing the other bounds.
 # δ, D, c, ω_k and β_k are formed from significands and exponents, so none of them leaves the
 # range of Float64 on the way. A bound that overflows is infinite, which only refuses a pass. What
 # remains is the accuracy of the QP solve to HiGHS's tolerances. The common referee checks every
 # returned point.
 
-const PROX_LINEAR_VERSION  = "1.6.1"
-const PROX_LINEAR_DEFAULTS = (gamma = 1.0,)
+const PROX_LINEAR_VERSION  = "1.7.0"   # 1.7.0: the QP policy of the check, the residual from the
+                                       # multipliers, the closed form when no kink is crossed
+const PROX_LINEAR_DEFAULTS = (gamma = 1.0, eps_act = 1e-6)
 
 const _QP_CAP   = 1e15    # costs and bounds passed to HiGHS stay below this (its limit: 10²⁰)
 const _QP_SMALL = 1e-12   # HiGHS's small_matrix_value, set to its least allowed value
-const _QP_REG   = 1e-7    # HiGHS's qp_regularization_value λ, set to its default (step 1)
+const _QP_REG   = _RES_REG  # HiGHS's qp_regularization_value λ of the first attempt (step 1)
 const _U        = eps(Float64) / 2    # the unit roundoff 2⁻⁵³
 const _TINY     = nextfloat(0.0)      # 2⁻¹⁰⁷⁴
 
@@ -246,16 +267,73 @@ function _value_bound(uv, μ, ρ, L, ratio, n, K)
     return ratio * (t1 + sh) * (1 + 8 * (n + K + 8) * _U)
 end
 
+# Whether every nonzero entry has a size in [10⁻¹⁰⁰, 10¹⁰⁰], so that no product of three of them
+# leaves the range of Float64.
+_ordinary(x) = all(v -> v == 0 || 1e-100 <= abs(v) <= 1e100, x)
+_ordinary(J::SparseMatrixCSC) = _ordinary(nonzeros(J))
+
+# The step that crosses no kink. With σ_k = sign(b_k), let g = a + γ Σ_k σ_k r_k g_k and d = −g/B.
+# If σ_k(b_k + g_kᵀd) ≥ 0 for every row with r_k > 0 and g_k ≠ 0, and no such row has b_k = 0, then
+# 0 ∈ g + Bd is the optimality condition of the subproblem, so d is its exact minimizer and
+# B‖d‖/N = ‖g‖/N. The test includes a bound on its rounding, and the value returned includes the
+# rounding of g. Returns (d, value), or `nothing` when the test fails or the data are not ordinary
+# (`_ordinary`), and then the QP is solved.
+function _pl_smooth(a, b, J, Jt, r, γ, B, N)
+    (_ordinary(a) && _ordinary(b) && _ordinary(J) && _ordinary(r) &&
+     _ordinary((γ, B, N))) || return nothing
+    n, K = length(a), length(b)
+    w = γ .* r .* sign.(b)
+    g = a .+ transpose(J) * w
+    d = .-g ./ B
+    aJ = abs.(J)
+    Jd, eJ = J * d, aJ * abs.(d)
+    δu = 4 * (n + K + 8) * _U
+    for k in 1:K
+        (γ > 0 && r[k] > 0 && eJ[k] + _maxabs(_col(Jt, k)) > 0) || continue
+        b[k] != 0 && abs(b[k]) + sign(b[k]) * Jd[k] >= δu * (abs(b[k]) + eJ[k]) || return nothing
+    end
+    v = _bound_norm(abs.(g) .+ δu .* (abs.(a) .+ transpose(aJ) * abs.(w))) / N
+    return (d, v * (1 + δu))
+end
+
+# ‖a + γ Σ_k r_k y_k g_k‖₂/N, the residual of the optimality condition of the subproblem at d = 0,
+# for the multipliers y of the solve: y_k is the solver's multiplier clamped to [−1, 1] for a kink
+# within the distance ρ = max(eps_act·‖a‖, eps·N)/B of x, that is |b_k| ≤ ρ‖g_k‖, and sign(b_k) for
+# the others. eps_act·‖a‖/B is the activity distance of the check, and eps·N/B is the longest step
+# that the stopping rule accepts, so a kink that such a step can cross may be crossed.
+# `ykeep[j]` is the multiplier of row `kept[j]`. It is computed with the data as
+# given. With the near-active kinks taken as active it is never below the distance of 0 to
+# ∂_C F_γ(x), as ρ₊ of the check is the residual of a feasible point.
+function _pl_residual(a, b, J, Jt, r, γ, B, N, eps_act, stop_eps, kept, ykeep)
+    ρ = max(eps_act * norm(a), stop_eps * N) / B
+    y = sign.(b)
+    if isfinite(ρ)
+        yk = Dict(zip(kept, ykeep))
+        for k in near_active(b, J, 1.0, ρ; Jt = Jt)
+            haskey(yk, k) && (y[k] = clamp(yk[k], -1.0, 1.0))
+        end
+    end
+    g = a .+ transpose(J) * (γ .* r .* y)
+    v = all(isfinite, g) ? _scaled_norm(g) / N : Inf
+    return isnan(v) ? Inf : v
+end
+
 """
-    prox_linear_step(a, b, J, r, γ, B; scale = ‖a‖ (1 if 0), deadline = Inf)
-        -> (d, status, value)
+    prox_linear_step(a, b, J, r, γ, B; scale = ‖a‖ (1 if 0), deadline = Inf, eps_act = 1e-6,
+                     stop_eps = 0.0, unit = scale, counter = nothing)
+        -> (d, status, value, residual)
 
 The prox-linear subproblem with t = 1/B: the minimizer d of
-aᵀd + γ Σ_k r_k |b_k + g_kᵀd| + (B/2)‖d‖², with g_k the rows of `J`, solved in the scaled form
-described at the top of this file, with N = `scale`. The data, all real, are first converted to
+aᵀd + γ Σ_k r_k |b_k + g_kᵀd| + (B/2)‖d‖², with g_k the rows of `J`, in closed form when the step
+crosses no kink, and otherwise solved in the scaled form described at the top of this file, with
+N = `scale`. The data, all real, are first converted to
 Float64, and the checks, the subproblem and the bound use the converted values: a value out of
 the Float64 range becomes ±Inf, 0 or a subnormal number there. `value` is the upper bound on
-B‖d‖/N described there, for the exact minimizer d, and NaN unless `status` is `:ok`.
+B‖d‖/N described there, for the exact minimizer d, and `residual` is the residual at x described
+there, with the activity level `eps_act` and the tolerance `stop_eps` of the stop. Both are NaN
+unless `status` is `:ok`. `unit` replaces N in the choice of the step unit δ only (the refinement
+described at the top of this file). `counter`, if given, has its
+field `qp` raised by one for each solve started.
 `status` is `:ok`, `:invalid_data` (after the conversion: non-finite data, a negative r_k, or B,
 γ or `scale` out of range), `:out_of_range` (a scaled cost or bound of size 10¹⁵ or more, no
 solve started), `:no_time` (no solve started), `:time_limit`, `:step_overflow` (the solve ended
@@ -264,26 +342,34 @@ value.
 """
 prox_linear_step(a::AbstractVector{<:Real}, b::AbstractVector{<:Real}, J::AbstractMatrix{<:Real},
                  r::AbstractVector{<:Real}, γ::Real, B::Real;
-                 scale::Union{Nothing,Real} = nothing, deadline::Real = Inf) =
+                 scale::Union{Nothing,Real} = nothing, deadline::Real = Inf,
+                 eps_act::Real = PROX_LINEAR_DEFAULTS.eps_act, stop_eps::Real = 0.0,
+                 unit::Union{Nothing,Real} = nothing, counter = nothing) =
     _prox_linear_step(Vector{Float64}(a), Vector{Float64}(b), _float64_matrix(J),
-                      Vector{Float64}(r), γ, B, scale, deadline)
+                      Vector{Float64}(r), γ, B, scale, deadline, Float64(eps_act),
+                      Float64(stop_eps), unit, counter)
 
 # The body of `prox_linear_step`, on the data converted to Float64.
 function _prox_linear_step(a::Vector{Float64}, b::Vector{Float64},
                            J::Union{Matrix{Float64},SparseMatrixCSC{Float64,Int}},
-                           r::Vector{Float64}, γ::Real, B::Real, scale, deadline::Real)
+                           r::Vector{Float64}, γ::Real, B::Real, scale, deadline::Real,
+                           eps_act::Float64, stop_eps::Float64, unit, counter)
     n, K = length(a), length(b)
     Bf, γf = Float64(B), Float64(γ)
-    bad = (zeros(n), :invalid_data, NaN)
+    bad = (zeros(n), :invalid_data, NaN, NaN)
     (all(isfinite, a) && all(isfinite, b) && _allfinite(J) && all(isfinite, r) &&
      all(>=(0), r) && Bf > 0 && isfinite(Bf) && 0 <= γf <= 1) || return bad
     Nf = scale === nothing ? _scaled_norm(a) : Float64(scale)
     scale === nothing && Nf == 0 && (Nf = 1.0)
     (Nf > 0 && isfinite(Nf)) || return bad
-    fq, eq = _split_prodquot(Nf, 1.0, Bf)                  # N/B = fq·2^eq
-    eδ = exponent(fq) + eq                                  # δ = 2^eδ ∈ (N/(2B), N/B]
-    ratio = ldexp(1 / fq, eδ - eq)                          # Bδ/N ∈ (1/2, 1]
+    Uf = unit === nothing ? Nf : Float64(unit)
+    (Uf > 0 && isfinite(Uf)) || return bad
+    fq, eq = _split_prodquot(Uf, 1.0, Bf)                  # U/B = fq·2^eq, U = N by default
+    eδ = exponent(fq) + eq                                  # δ = 2^eδ ∈ (U/(2B), U/B]
+    ratio = ldexp(1 / fq, eδ - eq) * (Uf / Nf)              # Bδ/N, in (1/2, 1] for U = N
     Jt = _transpose(J)
+    smooth = _expired(deadline) ? nothing : _pl_smooth(a, b, J, Jt, r, γf, Bf, Nf)
+    smooth === nothing || return (smooth[1], :ok, smooth[2], smooth[2])
     # D = Σ_i f_i 2^(e_i): the term ‖c‖ = ‖a‖/(Bδ), then ω_k ‖ĝ_k‖ = γ r_k ‖g_k‖/(Bδ) for each
     # row whose term depends on u.
     fs, es = Float64[], Int[]
@@ -340,44 +426,52 @@ function _prox_linear_step(a::Vector{Float64}, b::Vector{Float64},
     end
     c .+= comp
     fits = x -> abs(x) < _QP_CAP                           # false for NaN and ±Inf
-    (all(fits, c) && all(fits, ω) && all(fits, lo)) || return (zeros(n), :out_of_range, NaN)
+    (all(fits, c) && all(fits, ω) && all(fits, lo)) || return (zeros(n), :out_of_range, NaN, NaN)
     # ρ bounds the distance between the minimizers with the computed and the exact c, ω_k and
     # β_k, for the rows as passed (see the header).
     ρc = _bound_norm(abs.(c .- cr) .+ 2 .* (cm .+ 3) .* _U .* ca) + slop * _TINY
     ρ = ρc + ρω + sqrt(2 * (ωsub + length(keep))) * ldexp(1.0, -537)
-    _expired(deadline) && return (zeros(n), :no_time, NaN)
-    model = Model(HiGHS.Optimizer)
-    set_silent(model)
-    set_attribute(model, "small_matrix_value", _QP_SMALL)
-    set_attribute(model, "qp_regularization_value", _QP_REG)    # bounded in step 1 of the header
     m = length(keep)
-    @variable(model, u[1:n])
-    @variable(model, z[1:m])
     L = 0.0                       # Σ_k ω_k ‖entries of ĝ_k set to zero‖, for the exact ω_k
     μ = _QP_REG                   # the regularization factor of step 1, for Ĝ empty
+    Ĝ = nothing
     if m > 0
         Ĝ, drop = _scaled_rows(J, rows[keep], eσ[keep])
         L = sum((ω[j] * (1 + 3 * _U) + _TINY) * drop[j] for j in 1:m)
         μ = _reg_mu(Ĝ)
-        Gu = Ĝ * u
-        @constraint(model, z .- s .* Gu .>= 0)
-        @constraint(model, z .+ s .* Gu .>= lo)
     end
-    @objective(model, Min, sum(c[i] * u[i] for i in 1:n) +
-                           sum(ω[j] * z[j] for j in 1:m; init = 0.0) +
-                           0.5 * sum(u[i]^2 for i in 1:n))
-    _set_deadline!(model, deadline) || return (zeros(n), :no_time, NaN)
-    optimize!(model)
-    st = termination_status(model)
-    st == MOI.OPTIMAL || return (zeros(n), _status(st), NaN)
-    uv = value.(u)
+    model, refs, st = _policy_qp(deadline; small = _QP_SMALL, counter = counter) do model
+        @variable(model, u[1:n])
+        @variable(model, z[1:m])
+        r1, r2 = nothing, nothing
+        if m > 0
+            Gu = Ĝ * u
+            r1 = @constraint(model, z .- s .* Gu .>= 0)
+            r2 = @constraint(model, z .+ s .* Gu .>= lo)
+        end
+        @objective(model, Min, sum(c[i] * u[i] for i in 1:n) +
+                               sum(ω[j] * z[j] for j in 1:m; init = 0.0) +
+                               0.5 * sum(u[i]^2 for i in 1:n))
+        (u = u, r1 = r1, r2 = r2)
+    end
+    st == :ok || return (zeros(n), st, NaN, NaN)
+    uv = value.(refs.u)
     d = ldexp.(uv, eδ)
-    all(isfinite, d) || return (zeros(n), :step_overflow, NaN)
-    return (d, :ok, _value_bound(uv, μ, ρ, L, ratio, n, K))
+    all(isfinite, d) || return (zeros(n), :step_overflow, NaN, NaN)
+    value_bound = _value_bound(uv, μ, ρ, L, ratio, n, K)
+    # The multiplier of kept row j is s_j(μ₁ − μ₂)/ω_j, with μ₁ and μ₂ those of its inequalities.
+    y = Float64[]
+    if m > 0
+        has_duals(model) || return (d, :ok, value_bound, Inf)
+        y = [ω[j] > 0 ? s[j] * (dual(refs.r1[j]) - dual(refs.r2[j])) / ω[j] : 0.0 for j in 1:m]
+        all(isfinite, y) || return (d, :ok, value_bound, Inf)
+    end
+    resid = _pl_residual(a, b, J, Jt, r, γf, Bf, Nf, eps_act, stop_eps, rows[keep], y)
+    return (d, :ok, value_bound, resid)
 end
 
 """
-    prox_linear(p, x0; B, gamma = 1.0, eps = 1e-8, maxiter = 1000, time_limit = Inf,
+    prox_linear(p, x0; B, gamma = 1.0, eps_act = 1e-6, eps = 1e-8, maxiter = 1000, time_limit = Inf,
                 track = false, callback = nothing) -> SolverResult
 
 The prox-linear method (Drusvyatskiy–Paquette, Algorithm 1) on F = m + γw, with t = 1/B and the
@@ -387,25 +481,28 @@ bound the curvature on every step segment: for γ = 1 the constant of assumption
 and eps are converted to Float64 first, then checked and used as converted.
 
 Flags:
-- `:passed`: the upper bound on ‖G_t(x)‖/N is at most eps at the returned point;
+- `:passed`: the stopping value is at most eps at the returned point: the larger of the upper
+  bound on ‖G_t(x)‖/N and, after a QP, the residual at the point;
 - `:numerical_failure`: non-finite data or ‖∇m(x⁰)‖, or a subproblem that was out of range, did
   not end optimal, or gave a step that is not finite;
 - `:stagnation`: a step rounds to no change of the point in floating point;
 - `:maxiter`, `:time_limit`.
 
-`stop_value` is the upper bound on ‖G_t(x)‖/N at the last subproblem solved, described at the
+`stop_value` is the stopping value at the last subproblem solved, described at the
 top of this file. The method uses no function values, so
 `f_evals = 0`. The endpoints in the result and the history are for reporting only. Budget: as in
 `radius_repair`, no first-order evaluation or QP starts once `time_limit` has elapsed, a call that
 started may finish, and the final endpoints are outside the budget.
 """
 function prox_linear(p::IntervalCoefficientProblem, x0::AbstractVector;
-                     B::Real, gamma::Real = PROX_LINEAR_DEFAULTS.gamma, eps::Real = 1e-8,
+                     B::Real, gamma::Real = PROX_LINEAR_DEFAULTS.gamma,
+                     eps_act::Real = PROX_LINEAR_DEFAULTS.eps_act, eps::Real = 1e-8,
                      maxiter::Int = 1000, time_limit::Real = Inf, track::Bool = false,
                      callback = nothing)
-    Bf, γ, ϵ = Float64(B), Float64(gamma), Float64(eps)
+    Bf, γ, ϵ, εa = Float64(B), Float64(gamma), Float64(eps), Float64(eps_act)
     (Bf > 0 && isfinite(Bf)) || throw(ArgumentError("need finite B > 0 in Float64"))
     0 <= γ <= 1 || throw(ArgumentError("need 0 ≤ γ ≤ 1"))
+    0 <= εa <= 1 || throw(ArgumentError("need 0 ≤ eps_act ≤ 1 in Float64"))
     (ϵ >= 0 && isfinite(ϵ)) || throw(ArgumentError("need finite eps ≥ 0 in Float64"))
     maxiter >= 0 || throw(ArgumentError("need maxiter ≥ 0"))
     time_limit >= 0 || throw(ArgumentError("need time_limit ≥ 0"))
@@ -413,7 +510,8 @@ function prox_linear(p::IntervalCoefficientProblem, x0::AbstractVector;
     deadline = isfinite(time_limit) ? t0 + time_limit : Inf
     x = Vector{Float64}(x0)
     history = IterRecord[]
-    qp, fails, grad_evals, k = 0, 0, 0, 0
+    cnt = RRCounters()
+    grad_evals, k = 0, 0
     flag, value = :maxiter, NaN
     scale = 1.0
     while true
@@ -435,19 +533,24 @@ function prox_linear(p::IntervalCoefficientProblem, x0::AbstractVector;
             end
             scale = N > 0 ? N : 1.0
         end
-        d, st, v = prox_linear_step(a, b, J, p.r, γ, Bf; scale = scale, deadline = deadline)
+        d, st, v, vr = prox_linear_step(a, b, J, p.r, γ, Bf; scale = scale, deadline = deadline,
+                                        eps_act = εa, stop_eps = ϵ, counter = cnt)
+        if st == :ok && ϵ < vr < Inf && (v <= ϵ || x .+ d == x)
+            # The solver's step says stop, the residual does not: refine once (header).
+            d, st, v, vr = prox_linear_step(a, b, J, p.r, γ, Bf; scale = scale,
+                                            deadline = deadline, eps_act = εa, stop_eps = ϵ,
+                                            unit = vr * scale, counter = cnt)
+        end
         if st == :no_time || st == :time_limit
-            st == :time_limit && (qp += 1)
             flag = :time_limit
             break
         end
-        (st == :invalid_data || st == :out_of_range) || (qp += 1)    # these start no solve
         if st != :ok
-            fails += 1
+            cnt.fail += 1
             flag = :numerical_failure
             break
         end
-        value = v                         # an upper bound on ‖G_t(x)‖/N, t = 1/B
+        value = max(v, vr)                # the bound on ‖G_t(x)‖/N, t = 1/B, and the residual
         if value <= ϵ
             flag = :passed
             break
@@ -469,7 +572,7 @@ function prox_linear(p::IntervalCoefficientProblem, x0::AbstractVector;
         k += 1
         if track
             fl, fu = endpoints(p, x)
-            push!(history, IterRecord(k, 0, elapsed_since(c0), fl, fu, -1, false, 0, qp, 0,
+            push!(history, IterRecord(k, 0, elapsed_since(c0), fl, fu, -1, false, 0, cnt.qp, 0,
                                       copy(x)))
         end
         callback === nothing || callback(k, value, maxiter)
@@ -478,6 +581,6 @@ function prox_linear(p::IntervalCoefficientProblem, x0::AbstractVector;
     return make_result(converged = flag == :passed, iterations = k, f_evals = 0,
                        cpu_time = elapsed_since(c0), x = x, flag = flag, history = history,
                        f_lower = fl, f_upper = fu, grad_evals = grad_evals, lp_calls = 0,
-                       qp_calls = qp, scan_calls = 0, solver_failures = fails,
-                       stop_value = value)
+                       qp_calls = cnt.qp, scan_calls = 0, solver_failures = cnt.fail,
+                       stop_value = value, qp_fallbacks = cnt.hipo)
 end

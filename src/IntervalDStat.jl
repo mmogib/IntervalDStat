@@ -27,7 +27,9 @@ include("sign_cell.jl")         # competitor: sign-cell enumeration, Fliege–Sv
 include("gebken_peitz.jl")      # competitor: Gebken–Peitz descent on (f₋, f₊)
 include("referee.jl")           # common referee at the final point of any method
 include("stat_tests.jl")        # s10: random first-order data at Clarke-critical points
+include("spurious.jl")          # s35: problems with a known spurious Clarke-critical point
 include("experiments.jl")       # run harness of the scripts: methods, identity, run and record
+include("outcomes.jl")          # the outcome tables shared by the benchmark summaries
 
 # === Exports ===
 export
@@ -38,7 +40,7 @@ export
     # Experiment database
     open_db, make_config_hash, ensure_config!, is_done, insert_result!,
     insert_history!, record_run!, export_results_csv, print_summary, insert_referee!,
-    export_referee_csv,
+    export_referee_csv, export_checkpoints_csv, attainment,
     # Problems
     IntervalCoefficientProblem, midpoint, radius, endpoints, model_data,
     get_problem, list_problems,
@@ -68,16 +70,22 @@ export
     GEBKEN_PEITZ_VERSION, GEBKEN_PEITZ_DEFAULTS, gebken_peitz_descent,
     # Referee
     REFEREE_VERSION, REFEREE_DEFAULTS, RefereeLevel, RefereeReport, referee,
+    CHECKPOINT_LEVELS, CheckpointRow, checkpoint_iterates, checkpoints,
     # The test of stationarity on random first-order data (s10)
     STAT_TESTS_VERSION, STAT_TIE, clarke_critical_data, stat_test, stat_test_done,
     insert_stat_tests!,
     export_stat_tests_csv,
+    # Problems with a spurious Clarke-critical point (s35)
+    SPURIOUS_VERSION, spurious_problem, spurious_dependent_problem, spurious_starts,
     # The paths of the illustrations (s20)
     insert_paths!, paths_done, export_paths_csv,
     # The generated instances (s30)
     record_instance!, export_instance_runs_csv, export_instance_referee_csv,
     # Experiment harness
-    EXPERIMENTS_VERSION, MethodSpec, method_specs, with_params, config_identity, run_method,
-    start_fingerprint, is_complete, run_and_record!, warmup!
+    EXPERIMENTS_VERSION, PROTOCOL_VERSION, MethodSpec, method_specs, with_params,
+    config_identity, run_method,
+    start_fingerprint, is_complete, run_and_record!, warmup!,
+    # The outcome tables of the benchmarks (s30, s35, s40, s50)
+    RISE_TOL, final_residual, rose, unassessed, outcome_table
 
 end # module

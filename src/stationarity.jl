@@ -38,7 +38,8 @@
 #     dependent active columns (over 10⁶ iterations in 5 s at the SUSHI start x = 0,
 #     45 columns of rank 9). HiPO alone leaves about 10⁻⁵ in a zero residual, since its
 #     tolerance applies to the squared norm, and it can end with an unknown status.
-#     Only an attempt that ends optimal gives a value.
+#     Only an attempt that ends optimal gives a value. A small residual is then refined by solving
+#     again in its own unit (`_min_residual`).
 
 # ============================================================================
 # Helpers
@@ -343,12 +344,62 @@ const _RES_REG  = 1e-12
 const _RES_ITER = 10_000
 const _RES_TIME = 1.0
 
+# One more QP solve started on `counter` (an object with a field `qp`, or `nothing`). A solve by
+# the fallback solver, HiPO, is also counted in the field `hipo` where the object has one.
+function _count_qp!(counter, solver::String)
+    counter === nothing && return nothing
+    counter.qp += 1
+    solver == "hipo" && hasproperty(counter, :hipo) && (counter.hipo += 1)
+    return nothing
+end
+
+# The QP policy of the check, for the QPs of the competitors: the active-set solver with
+# regularization _RES_REG, within _RES_ITER iterations and _RES_TIME seconds, then, if it does not
+# end optimal and time is left, a fresh model with HiPO and the time left before `deadline`. The
+# feasibility and optimality tolerances are HiGHS's defaults (10⁻⁷, and 10⁻⁸ for the
+# interior-point method), as in the check. `build(model)` adds the variables, the constraints and
+# the objective, and returns the references that the caller reads. `small`, if given, is
+# HiGHS's `small_matrix_value`. Returns (model, refs, status), with status `:ok`, `:no_time` (no
+# solve started), `:time_limit` (the deadline passed during or after an attempt), or the solver
+# status of the last attempt. The model and the references are `nothing` unless the status is :ok.
+function _policy_qp(build, deadline::Real; small = nothing, counter = nothing)
+    st, started = :no_time, false
+    for solver in ("qpasm", "hipo")
+        _expired(deadline) && return (nothing, nothing, started ? :time_limit : :no_time)
+        model = Model(HiGHS.Optimizer)
+        set_silent(model)
+        set_attribute(model, "solver", solver)
+        small === nothing || set_attribute(model, "small_matrix_value", small)
+        if solver == "qpasm"
+            set_attribute(model, "qp_regularization_value", _RES_REG)
+            set_attribute(model, "qp_iteration_limit", _RES_ITER)
+        else
+            set_attribute(model, "hipo_system", "augmented")
+        end
+        refs = build(model)
+        limit = solver == "qpasm" ? min(deadline, time() + _RES_TIME) : deadline
+        _set_deadline!(model, limit) ||
+            return (nothing, nothing, started ? :time_limit : :no_time)
+        _count_qp!(counter, solver)
+        started = true
+        optimize!(model)
+        ts = termination_status(model)
+        ts == MOI.OPTIMAL && return (model, refs, :ok)
+        st = _status(ts)
+    end
+    return (nothing, nothing, st)
+end
+
 # One attempt at the residual QP of `_min_residual`, on scaled data, with the HiGHS solver
 # `solver`: "qpasm", the active-set solver, within _RES_ITER iterations and _RES_TIME seconds even
 # for deadline = Inf, or "hipo", the interior-point solver, within the time left before
-# `deadline`. `counter.qp` is raised just before the solver starts. Returns (t, u, :ok), projected
-# onto the feasible set, after an optimal end, and (nothing, nothing, status) otherwise.
-function _residual_qp(â, ŝ, Q̂, tlo, thi, coupled, solver, deadline, counter)
+# `deadline`, and within _RES_TIME seconds in a refinement (ω ≠ 1). `counter.qp` is raised just
+# before the solver starts. The QP is posed around the feasible point (t0, u0) in the unit ω: the
+# variables are (t − t0)/ω and (u − u0)/ω, and the residual is divided by ω. With (0, 0) and ω = 1
+# it is the problem itself. Returns (t, u, :ok), projected onto the feasible set, after an optimal
+# end, and (nothing, nothing, status) otherwise.
+function _residual_qp(â, ŝ, Q̂, tlo, thi, coupled, solver, deadline, counter;
+                      t0 = 0.0, u0 = zeros(size(Q̂, 2)), ω = 1.0)
     n, m = size(Q̂)
     _expired(deadline) && return (nothing, nothing, :no_time)
     model = Model(HiGHS.Optimizer)
@@ -360,26 +411,27 @@ function _residual_qp(â, ŝ, Q̂, tlo, thi, coupled, solver, deadline, counter)
     else
         set_attribute(model, "hipo_system", "augmented")
     end
-    @variable(model, tlo <= t <= thi)
+    e0 = ω == 1 && t0 == 0 && all(iszero, u0) ? â : (â .+ t0 .* ŝ .+ Q̂ * u0) ./ ω
+    @variable(model, (tlo - t0) / ω <= t <= (thi - t0) / ω)
     if coupled
         @variable(model, u[1:m])
-        @constraint(model, u .<= t)
-        @constraint(model, -u .<= t)
+        @constraint(model, u .<= t .+ (t0 .- u0) ./ ω)
+        @constraint(model, -u .<= t .+ (t0 .+ u0) ./ ω)
     else
-        @variable(model, -1 <= u[1:m] <= 1)
+        @variable(model, (-1 - u0[k]) / ω <= u[k = 1:m] <= (1 - u0[k]) / ω)
     end
     @variable(model, e[1:n])
-    @constraint(model, e .== â .+ ŝ .* t .+ Q̂ * u)
+    @constraint(model, e .== e0 .+ ŝ .* t .+ Q̂ * u)
     @objective(model, Min, sum(e[i]^2 for i in 1:n))
-    limit = solver == "qpasm" ? min(deadline, time() + _RES_TIME) : deadline
+    limit = solver == "qpasm" || ω != 1 ? min(deadline, time() + _RES_TIME) : deadline
     _set_deadline!(model, limit) || return (nothing, nothing, :no_time)
-    counter === nothing || (counter.qp += 1)
+    _count_qp!(counter, solver)
     optimize!(model)
     st = termination_status(model)
     st == MOI.OPTIMAL || return (nothing, nothing, _status(st))
-    tv = clamp(value(t), tlo, thi)
+    tv = clamp(t0 + ω * value(t), tlo, thi)
     bound = coupled ? tv : 1.0
-    uv = clamp.(value.(u), -bound, bound)
+    uv = clamp.(u0 .+ ω .* value.(u), -bound, bound)
     return (tv, uv, :ok)
 end
 
@@ -392,6 +444,19 @@ end
 # started), `:time_limit` (the deadline passed during or after an attempt), or the solver status
 # of the last attempt. `counter`, if given, is an object with an integer field `qp`, raised by
 # one for each solve started (untyped, since `RRCounters` is defined later).
+#
+# Refinement. HiGHS stops when the objective, here the squared residual, gains too little, so a
+# small minimum comes out too large: 4·10⁻⁶ in place of 7·10⁻⁹ on one synthetic problem. While the
+# residual v of the scaled data is below _RES_REFINE and above _RES_FLOOR, where rounding takes
+# over, the QP is posed again around the point found, in the unit ω with ω ≤ v < 2ω, at most
+# _RES_PASSES times, and as long as the residual at least halves. The refinement uses the
+# solver that ended the first solve, within _RES_TIME seconds each time, since HiPO can fail to end
+# on these data. A solve that does not end optimal, or that finds no smaller residual, changes
+# nothing. The status is that of the first solve. A refinement that is cut thus leaves the residual
+# of a feasible point, which can be too large but not too small.
+const _RES_REFINE = 2.0^-7
+const _RES_FLOOR  = 2.0^-40
+const _RES_PASSES = 4
 function _min_residual(a, s, Q; tlo::Real, thi::Real, coupled::Bool, deadline::Real = Inf,
                        counter = nothing)
     n, m = size(Q)
@@ -405,13 +470,31 @@ function _min_residual(a, s, Q; tlo::Real, thi::Real, coupled::Bool, deadline::R
     σ = _scale(a, s, Q)
     â, ŝ, Q̂ = a ./ σ, s ./ σ, Q ./ σ
     _expired(deadline) && return (NaN, :no_time)
-    tv, uv, st = _residual_qp(â, ŝ, Q̂, tlo, thi, coupled, "qpasm", deadline, counter)
-    st == :ok && return (norm(a .+ tv .* s .+ Q * uv), :ok)
+    attempt(solver; kw...) = _residual_qp(â, ŝ, Q̂, tlo, thi, coupled, solver, deadline, counter;
+                                          kw...)
+    solver = "qpasm"
+    tv, uv, st = attempt(solver)
     st == :no_time && return (NaN, :no_time)
-    _expired(deadline) && return (NaN, :time_limit)
-    tv, uv, st = _residual_qp(â, ŝ, Q̂, tlo, thi, coupled, "hipo", deadline, counter)
-    st == :no_time && return (NaN, :time_limit)
-    st == :ok || return (NaN, st)
+    if st != :ok
+        _expired(deadline) && return (NaN, :time_limit)
+        solver = "hipo"
+        tv, uv, st = attempt(solver)
+        st == :no_time && return (NaN, :time_limit)
+        st == :ok || return (NaN, st)
+    end
+    resid(t, u) = norm(â .+ t .* ŝ .+ Q̂ * u)
+    v = resid(tv, uv)
+    for _ in 1:_RES_PASSES
+        _RES_FLOOR < v < _RES_REFINE || break
+        ω = ldexp(1.0, exponent(v))
+        t1, u1, st = attempt(solver; t0 = tv, u0 = uv, ω = ω)
+        st == :ok || break
+        v1 = resid(t1, u1)
+        v1 < v || break
+        done = v1 > v / 2
+        tv, uv, v = t1, u1, v1
+        done && break
+    end
     return (norm(a .+ tv .* s .+ Q * uv), :ok)
 end
 
@@ -422,7 +505,8 @@ end
 0 ∈ a + γ(s + Z) for some γ ∈ [0, 1], the first condition of part (b) of the dual form of the LP
 test (Section 4.1). A convex QP when there are active indices, and a closed form otherwise.
 `deadline` is an absolute `time()` value.
-`counter`, if given, has its field `qp` raised by one for each QP solve started (up to two).
+`counter`, if given, has its field `qp` raised by one for each QP solve started: one or two, and one
+more for each refinement of a small residual (`_min_residual`).
 """
 rho_plus(pd::PointData; deadline::Real = Inf, counter = nothing) =
     _min_residual(pd.a, pd.s, pd.Q; tlo = 0.0, thi = 1.0, coupled = true, deadline = deadline,

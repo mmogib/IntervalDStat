@@ -3,7 +3,7 @@
 # Provides: SQLite DB setup, content-addressable config hashing, CRUD operations,
 # CSV export, and summary printing. Shared across all scripts (s10–s70).
 #
-# DB file: results/experiments.db (single file for ALL experiments)
+# DB file: results/experiments_v2.db (single file for ALL experiments)
 # Storage: SQLite with WAL mode for concurrent read safety.
 #
 # Usage:
@@ -22,7 +22,9 @@
 # Constants
 # ============================================================================
 
-const DB_PATH = joinpath(JCODE_ROOT, "results", "experiments.db")
+# The results of release v1.0.0 stay in results/experiments.db. The measurement protocol of
+# `PROTOCOL_VERSION` (experiments.jl) writes to its own file, so the two are never mixed.
+const DB_PATH = joinpath(JCODE_ROOT, "results", "experiments_v2.db")
 
 # ============================================================================
 # Database Setup
@@ -56,7 +58,9 @@ end
 # that do not exist yet are skipped: they are created with the current columns.
 const RESULT_COLUMNS  = ["f_lower", "f_upper", "grad_evals", "lp_calls", "qp_calls",
                          "scan_calls", "solver_failures", "stop_value", "B", "x0_hash",
-                         "error_msg", "harness_version"]
+                         "error_msg", "harness_version", "qp_fallbacks", "protocol",
+                         "n_checkpoints", "dist_start", "dist_final", "dist_min",
+                         "f_lower_star", "f_upper_star", "xstar_hash"]
 const HISTORY_COLUMNS = ["f_lower", "f_upper", "trial_j", "repaired", "lp_calls", "qp_calls",
                          "scan_calls"]
 # The referee columns, in the order of `_referee_values` (referee.jl writes the rows).
@@ -65,7 +69,8 @@ const REFEREE_COLUMNS = ["eps", "referee_version", "tol", "kappa", "max_cells", 
                          "rho_plus_status", "lp_case", "margin", "lp_status", "passed", "clarke",
                          "clarke_status", "nonstat", "nonstat_status", "cell_decision",
                          "cell_value", "cell_status", "df_lower", "df_upper", "lu_improves",
-                         "rise_lower_step", "rise_lower_start", "dist_bound", "dist_status",
+                         "rise_lower_step", "rise_lower_start", "rise_upper_step",
+                         "rise_upper_start", "dist_bound", "dist_status",
                          "referee_time", "referee_time_limit", "referee_solve_limit",
                          "referee_solves", "referee_complete"]
 
@@ -85,10 +90,15 @@ const PATH_COLUMNS = ["k", "x1", "x2", "f_lower", "f_upper", "run_id"]
 # The columns of the table `instances` (s30): how each generated problem was made.
 const INSTANCE_COLUMNS = ["problem", "generator", "version", "args_json", "B"]
 
+# The columns of the table `checkpoints` after the run key, in the order of `CheckpointRow`
+# (referee.jl).
+const CHECKPOINT_COLUMNS = ["k", "eps", "elapsed", "nactive", "residual", "passed", "status"]
+
 function _check_schema(db)
     for (table, cols) in (("results", RESULT_COLUMNS), ("history", HISTORY_COLUMNS),
                           ("referee", REFEREE_COLUMNS), ("stat_tests", STAT_COLUMNS),
-                          ("paths", PATH_COLUMNS), ("instances", INSTANCE_COLUMNS))
+                          ("paths", PATH_COLUMNS), ("instances", INSTANCE_COLUMNS),
+                          ("checkpoints", CHECKPOINT_COLUMNS))
         info = DataFrame(DBInterface.execute(db, "PRAGMA table_info($table)"))
         nrow(info) == 0 && continue
         have = Set(String.(info.name))
@@ -141,6 +151,15 @@ function _create_tables!(db)
             x0_hash     TEXT,
             error_msg   TEXT,
             harness_version TEXT,
+            qp_fallbacks INTEGER,       -- QP solves by the fallback solver, part of qp_calls
+            protocol    TEXT,           -- the measurement protocol (experiments.jl)
+            n_checkpoints INTEGER,      -- rows of this run in `checkpoints`
+            dist_start  REAL,           -- ‖x⁰ − x*‖, NULL when the problem has no planted x*
+            dist_final  REAL,           -- ‖x̂ − x*‖
+            dist_min    REAL,           -- the least ‖x^k − x*‖ along the run
+            f_lower_star REAL,          -- f₋(x*)
+            f_upper_star REAL,          -- f₊(x*)
+            xstar_hash  TEXT,           -- the fingerprint of x*
             PRIMARY KEY (config_hash, problem, dimension, init_point),
             FOREIGN KEY (config_hash) REFERENCES configs(config_hash)
         )
@@ -207,6 +226,8 @@ function _create_tables!(db)
             lu_improves      INTEGER,
             rise_lower_step  REAL,
             rise_lower_start REAL,
+            rise_upper_step  REAL,
+            rise_upper_start REAL,
             dist_bound       REAL,
             dist_status      TEXT,
             referee_time     REAL,
@@ -216,6 +237,27 @@ function _create_tables!(db)
             referee_complete    INTEGER,
             created_at       TEXT NOT NULL,
             PRIMARY KEY (config_hash, problem, dimension, init_point, eps),
+            FOREIGN KEY (config_hash, problem, dimension, init_point)
+                REFERENCES results(config_hash, problem, dimension, init_point)
+        )
+    """)
+
+    # The residual of the common check along a run (`checkpoints` of referee.jl): one row per
+    # chosen iterate and activity level, with the arrival time of the iterate.
+    DBInterface.execute(db, """
+        CREATE TABLE IF NOT EXISTS checkpoints (
+            config_hash TEXT NOT NULL,
+            problem     TEXT NOT NULL,
+            dimension   INTEGER NOT NULL,
+            init_point  TEXT NOT NULL,
+            k           INTEGER NOT NULL,
+            eps         REAL NOT NULL,
+            elapsed     REAL,
+            nactive     INTEGER,
+            residual    REAL,
+            passed      INTEGER,
+            status      TEXT,
+            PRIMARY KEY (config_hash, problem, dimension, init_point, k, eps),
             FOREIGN KEY (config_hash, problem, dimension, init_point)
                 REFERENCES results(config_hash, problem, dimension, init_point)
         )
@@ -370,6 +412,14 @@ function _delete_referee_rows!(db, hash, problem, dim, init)
     """, (hash, problem, dim, init))
 end
 
+# Delete the checkpoint rows of one run, without opening a transaction.
+function _delete_checkpoint_rows!(db, hash, problem, dim, init)
+    DBInterface.execute(db, """
+        DELETE FROM checkpoints
+        WHERE config_hash=? AND problem=? AND dimension=? AND init_point=?
+    """, (hash, problem, dim, init))
+end
+
 """
     insert_result!(db, config_hash, problem, dimension, init_point, run_id, result;
                    B = nothing, x0_hash = nothing, error = nothing, harness = nothing)
@@ -377,7 +427,9 @@ end
 Insert or replace a result row, in one transaction. `result` must be a `SolverResult` (or have
 the same field names). The referee rows of the run are deleted in the same transaction, since
 they judged the final point of the result being replaced. `record_run!` also replaces the history.
-The keywords fill the columns `B`, `x0_hash`, `error_msg` and `harness_version`, which are NULL
+The keywords fill the columns `B`, `x0_hash`, `error_msg`, `harness_version`, `protocol` and
+`n_checkpoints`, and `plant`, a named tuple `(dist_start, dist_final, dist_min, f_lower_star,
+f_upper_star, xstar_hash)`, fills the six columns of the planted point. Each is NULL
 when a keyword is `nothing`.
 """
 function insert_result!(db, hash::String, problem::String, dim::Int,
@@ -392,22 +444,31 @@ _null(v) = v === nothing ? missing : v
 # Delete the referee rows of one run and insert or replace its result row, without opening a
 # transaction. Callers wrap it in one, so a failed insert also restores the deleted rows.
 function _write_result_rows!(db, hash, problem, dim, init, run_id, result; B = nothing,
-                             x0_hash = nothing, error = nothing, harness = nothing)
+                             x0_hash = nothing, error = nothing, harness = nothing,
+                             protocol = nothing, n_checkpoints = nothing, plant = nothing)
+    pl = plant === nothing ? ntuple(_ -> missing, 6) :
+         (plant.dist_start, plant.dist_final, plant.dist_min, plant.f_lower_star,
+          plant.f_upper_star, plant.xstar_hash)
     _delete_referee_rows!(db, hash, problem, dim, init)
+    _delete_checkpoint_rows!(db, hash, problem, dim, init)
     DBInterface.execute(db, """
         INSERT OR REPLACE INTO results
             (config_hash, problem, dimension, init_point, run_id,
              converged, iterations, f_evals, cpu_time, flag, created_at,
              f_lower, f_upper, grad_evals, lp_calls, qp_calls, scan_calls,
-             solver_failures, stop_value, B, x0_hash, error_msg, harness_version)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             solver_failures, stop_value, B, x0_hash, error_msg, harness_version,
+             qp_fallbacks, protocol, n_checkpoints, dist_start, dist_final, dist_min,
+             f_lower_star, f_upper_star, xstar_hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (hash, problem, dim, init, run_id,
           result.converged ? 1 : 0, result.iterations, result.f_evals,
           result.cpu_time, string(result.flag),
           Dates.format(now(), "yyyy-mm-dd HH:MM:SS"),
           result.f_lower, result.f_upper, result.grad_evals, result.lp_calls,
           result.qp_calls, result.scan_calls, result.solver_failures, result.stop_value,
-          _null(B), _null(x0_hash), _null(error), _null(harness)))
+          _null(B), _null(x0_hash), _null(error), _null(harness), result.qp_fallbacks,
+          _null(protocol), _null(n_checkpoints), pl...))
 end
 
 # Replace the history rows of one run, without opening a transaction.
@@ -481,6 +542,7 @@ _referee_values(rep, L) = (
     string(L.lp_status), Int(L.passed), L.clarke, string(L.clarke_status), L.nonstat,
     string(L.nonstat_status), L.cell_decision, L.cell_value, string(L.cell_status),
     rep.df_lower, rep.df_upper, Int(rep.lu_improves), rep.rise_lower_step, rep.rise_lower_start,
+    rep.rise_upper_step, rep.rise_upper_start,
     rep.dist_bound, string(rep.dist_status), rep.time, rep.time_limit, rep.solve_limit,
     rep.solves, Int(rep.complete))
 
@@ -507,6 +569,41 @@ function _replace_referee_rows!(db, hash, problem, dim, init, rep)
         DBInterface.execute(db, sql, (hash, problem, dim, init, _referee_values(rep, L)...,
                                       stamp))
     end
+end
+
+# Replace the checkpoint rows of one run by `rows` (`CheckpointRow`, referee.jl), without opening a
+# transaction.
+function _replace_checkpoint_rows!(db, hash, problem, dim, init, rows)
+    cols = vcat(["config_hash", "problem", "dimension", "init_point"], CHECKPOINT_COLUMNS)
+    sql = "INSERT INTO checkpoints ($(join(cols, ", "))) " *
+          "VALUES ($(join(fill("?", length(cols)), ", ")))"
+    _delete_checkpoint_rows!(db, hash, problem, dim, init)
+    for c in rows
+        DBInterface.execute(db, sql, (hash, problem, dim, init, c.k, c.eps, c.elapsed, c.nactive,
+                                      c.residual, Int(c.passed), string(c.status)))
+    end
+end
+
+"""
+    export_checkpoints_csv(db, path; generator = nothing) -> Int
+
+Export every checkpoint row, with the method, the version and eps of its configuration, to a CSV
+file, or only those of the problems of the table `instances` made by `generator`. Returns the row
+count.
+"""
+function export_checkpoints_csv(db, path::String; generator = nothing)
+    where, key = generator === nothing ? ("", ()) :
+                 ("WHERE k.problem IN (SELECT problem FROM instances WHERE generator = ?)",
+                  (String(generator),))
+    df = DBInterface.execute(db, """
+        SELECT c.method, c.version, c.eps AS method_eps, k.*
+        FROM checkpoints k
+        JOIN configs c ON k.config_hash = c.config_hash
+        $where
+        ORDER BY c.method, k.problem, k.dimension, k.init_point, k.config_hash, k.k, k.eps
+    """, key) |> DataFrame
+    CSV.write(path, df)
+    return nrow(df)
 end
 
 # ============================================================================
@@ -710,10 +807,12 @@ function export_instance_runs_csv(db, path::String; generator::String)
                r.converged, r.iterations, r.f_evals, r.cpu_time, r.flag,
                r.f_lower, r.f_upper, r.grad_evals, r.lp_calls, r.qp_calls, r.scan_calls,
                r.solver_failures, r.stop_value, r.B, r.x0_hash, r.error_msg,
-               r.harness_version, r.run_id,
+               r.harness_version, r.qp_fallbacks, r.protocol, r.n_checkpoints, r.dist_start,
+               r.dist_final, r.dist_min, r.f_lower_star, r.f_upper_star, r.run_id,
                f.referee_version, f.passed AS passed_eps0, f.nactive, f.active_rank,
                f.rho_minus, f.rho_plus, f.rho_plus_status, f.lp_case, f.clarke,
-               f.lu_improves, f.rise_lower_step, f.rise_lower_start, f.referee_time,
+               f.lu_improves, f.rise_lower_step, f.rise_lower_start, f.rise_upper_step,
+               f.rise_upper_start, f.referee_time,
                f.referee_time_limit, f.referee_solve_limit, f.referee_complete,
                (SELECT MIN(g.eps) FROM referee g
                 WHERE g.config_hash = r.config_hash AND g.problem = r.problem
@@ -767,7 +866,8 @@ function export_results_csv(db, path::String)
                r.converged, r.iterations, r.f_evals, r.cpu_time, r.flag,
                r.f_lower, r.f_upper, r.grad_evals, r.lp_calls, r.qp_calls, r.scan_calls,
                r.solver_failures, r.stop_value, r.B, r.x0_hash, r.error_msg,
-               r.harness_version, r.run_id, r.created_at
+               r.harness_version, r.qp_fallbacks, r.protocol, r.n_checkpoints, r.dist_start,
+               r.dist_final, r.dist_min, r.f_lower_star, r.f_upper_star, r.run_id, r.created_at
         FROM results r
         JOIN configs c ON r.config_hash = c.config_hash
         ORDER BY c.method, r.problem, r.dimension, r.init_point
@@ -829,4 +929,23 @@ function print_summary(db, tee, method_order::Vector{String})
 
     println(tee, "  " * "-" ^ 62)
     println(tee, "  DB: $(DB_PATH)")
+end
+
+# ============================================================================
+# Attainment along a run
+# ============================================================================
+
+"""
+    attainment(db, config_hash, problem, dimension, init_point, tol) -> Union{Float64,Missing}
+
+The time at which the run reached the first of its checkpoints whose residual is at most `tol` at
+one of the levels stored (0 or 10⁻⁶), and `missing` if none is. It is the first attainment
+observed: between two checkpoints the residual is not known, and it need not decrease.
+"""
+function attainment(db, hash::String, problem::String, dim::Int, init::String, tol::Real)
+    r = DBInterface.execute(db, """
+        SELECT MIN(elapsed) AS t FROM checkpoints
+        WHERE config_hash=? AND problem=? AND dimension=? AND init_point=? AND residual <= ?
+    """, (hash, problem, dim, init, Float64(tol))) |> DataFrame
+    return r.t[1]
 end

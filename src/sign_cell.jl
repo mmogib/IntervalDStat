@@ -67,10 +67,26 @@
 #     its input limits. The LP of the pruning has the same rows, a coefficient −1 for z, bounds
 #     ±1 on d, and right sides 0. Entries of size 10⁻¹² or less are set to zero (HiGHS's
 #     `small_matrix_value`, set to that value), a numerical limitation for data far out of scale.
-#   - HiGHS adds λ = `qp_regularization_value` = 10⁻⁷ to every diagonal entry of the Hessian,
-#     û included, and solves to its own tolerances. So d_σ, ‖d_σ‖, α_σ and the stopping value are
-#     those of its solution of a slightly perturbed problem. No certified bound is claimed. The
-#     referee judges the final point.
+#   - Solver. Each QP follows the QP policy of the check (`_policy_qp`): the active-set solver with
+#     regularization 10⁻¹², capped, then HiPO. Both solve to HiGHS's tolerances.
+#   - Stopping norm. A small ‖d̂‖ from the solver does not show that ‖d_σ‖ is small: HiGHS can end
+#     at d̂ = 0 when the slopes are below its tolerance. So ‖d_σ‖ is not taken from d̂. By duality
+#     d_σ is minus the least-norm point of {π₊c₊ + π₋c₋ − Σ_k ν_k σ_k g_k : π_± ≥ 0, π₊ + π₋ = 1,
+#     ν ≥ 0}. The multipliers that the solver returns are projected onto these constraints, and
+#     the norm of the resulting point is computed with the slopes and gradients as given. Up to
+#     rounding it is never below ‖d_σ‖, so inaccurate multipliers can delay a stop but not cause
+#     one. Without multipliers it is Inf. Minus this point is not used as a step, since for
+#     inaccurate multipliers it can lie outside C_σ, where the slopes c_± are not those of the
+#     model. The step is the solver's d̂, which meets the cell rows up to HiGHS's feasibility
+#     tolerance. The line search tests the endpoints themselves, so an error there can cost
+#     halvings but cannot raise an endpoint.
+#   - Refinement. The active-set solver returns d̂ = 0 for solutions up to about 10⁻⁵, since the
+#     objective gains too little. So when the stopping norm v̂ of a cell, in the scaled variables,
+#     is below `_SC_REFINE` but above the stop, its QP is solved once more with d̂ and û divided
+#     by ρ, the power of two with ρ ≤ v̂ < 2ρ, that is, with the cost 1/ρ on û. The smaller
+#     of the two norms is used, and the better of the two directions d̂.
+#   - With A = ∅ no QP is solved: d = −(a + β*s), with β* = clip(−aᵀs/‖s‖², −1, 1), and d = −a for
+#     s = 0 (`_sc_smooth`).
 #   - A cell whose QP does not end optimal, or returns a d̂ that is not finite, and a rejected
 #     candidate, count as solver failures and are left out of the choice. An iteration with such
 #     a cell never passes: where it would, the run stops with `:numerical_failure`. So it does
@@ -90,44 +106,81 @@
 # evaluation. A call that started may finish, and its result is used. Endpoints evaluated only for
 # reporting are outside the budget.
 
-const SIGN_CELL_VERSION  = "1.1.1"
+const SIGN_CELL_VERSION  = "1.2.1"    # 1.2.1: the step is always the solver's direction.
+                                      # 1.2.0: the QP policy of the check, the stopping norm from
+                                      # the multipliers, the closed form without active kinks
 const SIGN_CELL_DEFAULTS = (eps_act = 1e-6, beta = 1e-3, prune = true, tol_cell = 1e-9,
                             max_cells = 65536, max_backtracks = 1075)
+const _SC_REFINE = 2.0^-7                    # the stopping norm below which a cell is refined
+
+# The subproblem with no near-active kink, for the slopes c_± = a ± v: d = −(a + β*v), with β* the
+# minimizer of ‖a + βv‖ over [−1, 1], the closed form that the check uses for ρ₊ (`_min_residual`).
+# For v = 0, d = −a. Returns the tuple of `_sc_cell`, with status :closed, or :zero for d = 0.
+function _sc_smooth(a::Vector{Float64}, v::Vector{Float64})
+    cp, cm = a .+ v, a .- v
+    β = all(iszero, v) ? 0.0 : clamp(-_ratio(a, v), -1.0, 1.0)
+    d = .-(a .+ β .* v)
+    m = _maxabs(d)
+    m == 0 && return (:zero, zeros(length(a)), 0, 0.0, 0.0, 0.0)
+    e = exponent(max(_maxabs(cp), _maxabs(cm), m))
+    d̂ = ldexp.(d, -e)
+    return (:closed, d̂, e, dot(ldexp.(cp, -e), d̂), dot(ldexp.(cm, -e), d̂), _scaled_norm(d̂))
+end
 
 # The QP of one cell in the scaled variables of the header, from the slopes c₊ = cp and c₋ = cm,
-# the scaled cell rows Ĝ and the signs σ. Returns (status, d̂, e, p₊, p₋) with d = 2^e d̂ and
-# c_±ᵀd = 4^e p_±. status is :ok; :zero for c₊ = c₋ = 0, with d̂ = 0 and no solve; :no_time when
-# no solve started; :not_finite for a d̂ that is not finite; or the solver status (`_status`).
-function _sc_cell(cp::Vector{Float64}, cm::Vector{Float64}, Ĝ, σ::Vector{Float64},
-                  deadline::Real)
+# the scaled cell rows Ĝ, the same rows as the columns of Gt without any entry set to zero, and the
+# signs σ. Returns (status, d̂, e, p₊, p₋, v̂) with d = 2^e d̂ and c_±ᵀd = 4^e p_±. 2^e v̂ is the
+# stopping norm of the cell, recomputed from the multipliers of the solve (header): up to rounding
+# it is never below ‖d_σ‖, and it is Inf when the solver gives no usable multipliers. status is
+# :ok; :zero for c₊ = c₋ = 0, with d̂ = 0 and no solve; :no_time when no solve started; :not_finite
+# for a d̂ that is not finite; or the status of `_policy_qp`. A stopping norm 2^e v̂ ≤ `done` is not
+# refined.
+function _sc_cell(cp::Vector{Float64}, cm::Vector{Float64}, Ĝ, Gt, σ::Vector{Float64},
+                  deadline::Real, counter = nothing; done::Real = 0.0)
     n = length(cp)
     mc = max(_maxabs(cp), _maxabs(cm))
-    mc == 0 && return (:zero, zeros(n), 0, 0.0, 0.0)
+    mc == 0 && return (:zero, zeros(n), 0, 0.0, 0.0, 0.0)
     e = exponent(mc)
     sp, sm = ldexp.(cp, -e), ldexp.(cm, -e)           # exact, entries in (−2, 2)
     hp = [abs(c) <= _QP_SMALL ? 0.0 : c for c in sp]
     hm = [abs(c) <= _QP_SMALL ? 0.0 : c for c in sm]
-    _expired(deadline) && return (:no_time, zeros(n), e, 0.0, 0.0)
-    model = Model(HiGHS.Optimizer)
-    set_silent(model)
-    set_attribute(model, "small_matrix_value", _QP_SMALL)
-    set_attribute(model, "qp_regularization_value", _QP_REG)
-    @variable(model, dh[1:n])
-    @variable(model, uh)
-    @constraint(model, sum(hp[i] * dh[i] for i in 1:n) <= uh)
-    @constraint(model, sum(hm[i] * dh[i] for i in 1:n) <= uh)
-    if !isempty(σ)
+    # The QP with the cost ω on uh: for ω = 1/ρ its solution is d̂/ρ, with the multipliers of the
+    # two slopes summing to ω.
+    solve(ω) = _policy_qp(deadline; small = _QP_SMALL, counter = counter) do model
+        @variable(model, dh[1:n])
+        @variable(model, uh)
+        rp = @constraint(model, uh - sum(hp[i] * dh[i] for i in 1:n) >= 0)
+        rm = @constraint(model, uh - sum(hm[i] * dh[i] for i in 1:n) >= 0)
         Gd = Ĝ * dh
-        @constraint(model, σ .* Gd .>= 0)
+        rc = @constraint(model, σ .* Gd .>= 0)
+        @objective(model, Min, ω * uh + 0.5 * sum(dh[i]^2 for i in 1:n))
+        (dh = dh, rp = rp, rm = rm, rc = rc)
     end
-    @objective(model, Min, uh + 0.5 * sum(dh[i]^2 for i in 1:n))
-    _set_deadline!(model, deadline) || return (:no_time, zeros(n), e, 0.0, 0.0)
-    optimize!(model)
-    st = termination_status(model)
-    st == MOI.OPTIMAL || return (_status(st), zeros(n), e, 0.0, 0.0)
-    d̂ = value.(dh)
-    all(isfinite, d̂) || return (:not_finite, zeros(n), e, 0.0, 0.0)
-    return (:ok, d̂, e, dot(sp, d̂), dot(sm, d̂))
+    αval(t) = max(t[2], t[3]) + dot(t[1], t[1]) / 2
+    best, v̂, ω = nothing, Inf, 1.0
+    for pass in 1:2                                  # the second pass is the refinement (header)
+        model, refs, st = solve(ω)
+        if st != :ok
+            pass == 1 && return (st, zeros(n), e, 0.0, 0.0, Inf)
+            break
+        end
+        dv = value.(refs.dh) ./ ω
+        if all(isfinite, dv)
+            t = (dv, dot(sp, dv), dot(sm, dv))
+            (best === nothing || αval(t) < αval(best)) && (best = t)
+        end
+        has_duals(model) || break
+        πp, πm = max(dual(refs.rp), 0.0), max(dual(refs.rm), 0.0)
+        sπ = πp + πm
+        ν = max.(dual.(refs.rc), 0.0) ./ sπ
+        (sπ > 0 && isfinite(sπ) && all(isfinite, ν)) || break
+        d̃ = Gt * (σ .* ν) .- (πp / sπ) .* sp .- (πm / sπ) .* sm
+        v̂ = min(v̂, _scaled_norm(d̃))                 # for the stop only (header)
+        (v̂ < _SC_REFINE && ldexp(v̂, e) > done) || break
+        ω = ldexp(1.0, -exponent(v̂))
+    end
+    best === nothing && return (:not_finite, zeros(n), e, 0.0, 0.0, Inf)
+    return (:ok, best[1], e, best[2], best[3], v̂)
 end
 
 # The pruning LP of the header for the pattern σ on the first rows of Ĝ (`Gj`, one row per sign).
@@ -305,8 +358,15 @@ function sign_cell_descent(p::IntervalCoefficientProblem, x0::AbstractVector;
         mA = length(A)
         ws = p.r .* sign.(b)
         ws[A] .= 0.0
-        Ĝ = mA > 0 ? _scaled_rows(J, A, [exponent(_maxabs(_col(Jt, kk))) for kk in A])[1] :
-            nothing
+        Ĝ, Gt = nothing, nothing
+        if mA > 0
+            ek = [exponent(_maxabs(_col(Jt, kk))) for kk in A]
+            Ĝ = _scaled_rows(J, A, ek)[1]
+            Gt = zeros(p.n, mA)                      # the same rows, as columns, none set to zero
+            for j in 1:mA
+                Gt[:, j] .= ldexp.(_col(Jt, A[j]), -ek[j])
+            end
+        end
         pats, pst = _sc_patterns(Ĝ, mA, prune, tolc, mcells, deadline, cnt)
         if pst != :ok
             flag = pst
@@ -326,22 +386,18 @@ function sign_cell_descent(p::IntervalCoefficientProblem, x0::AbstractVector;
                 outcome = :numerical_failure
                 break
             end
-            st, d̂, e, pp, pm = _sc_cell(cp, cm, Ĝ, σ, deadline)
-            if st == :no_time
+            st, d̂, e, pp, pm, v̂ = mA == 0 ? _sc_smooth(a, v) :
+                                  _sc_cell(cp, cm, Ĝ, Gt, σ, deadline, cnt; done = ϵ * scale)
+            if st == :no_time || st == :time_limit
                 outcome = :time_limit
                 break
             end
-            st == :zero || (cnt.qp += 1)
-            if st == :time_limit
-                outcome = :time_limit
-                break
-            end
-            if st != :ok && st != :zero
+            if st != :ok && st != :zero && st != :closed
                 cnt.fail += 1
                 cell_failed = true
                 continue
             end
-            nd = st == :zero ? 0.0 : ldexp(_scaled_norm(d̂), e)
+            nd = ldexp(v̂, e)                         # the stopping norm of the cell (header)
             D = max(D, nd)
             (ϵ > 0 ? nd / scale <= ϵ : nd == 0) && continue    # small: not a candidate
             α̂ = max(pp, pm) + dot(d̂, d̂) / 2
@@ -439,5 +495,5 @@ function sign_cell_descent(p::IntervalCoefficientProblem, x0::AbstractVector;
                        cpu_time = elapsed_since(c0), x = x, flag = flag, history = history,
                        f_lower = fl_end, f_upper = fu_end, grad_evals = grad_evals,
                        lp_calls = cnt.lp, qp_calls = cnt.qp, scan_calls = 0,
-                       solver_failures = cnt.fail, stop_value = value)
+                       solver_failures = cnt.fail, stop_value = value, qp_fallbacks = cnt.hipo)
 end

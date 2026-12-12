@@ -105,6 +105,15 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
             out, _ = stop_test(a, b, J, pr.r, 1.0, norm(a); eps = 1e-8, eps_act = 1e-6, cnt = c,
                                deadline = time() + 5.0)
             @test out == :continue && c.qp == 2 && c.fail == 0
+            # Prox-linear on SUSHI A with the ridge and B of the application (s40), from x = 0: the
+            # check confirms its stop at level 10⁻⁶. Before small residuals were refined
+            # (`_min_residual`), the check gave 1.4·10⁻⁶ here for a minimum below 6·10⁻⁹.
+            da = sushi_pairs(:a)
+            κ = ranking_curvature_bound(da; κ = 0.0) / 9
+            pa, Ba = ranking_problem(da; κ = κ, x0 = zeros(10)), ranking_curvature_bound(da; κ = κ)
+            r = prox_linear(pa, zeros(10); B = Ba, time_limit = 60.0)
+            lv = referee(pa, zeros(10), r; B = Ba).levels[2]
+            @test r.flag == :passed && lv.eps == 1e-6 && lv.passed && lv.rho_plus <= 1e-8
         else
             @info "SUSHI data not found; parser tests skipped"
         end
@@ -1362,25 +1371,31 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
         # c₋ = (0, −1/2), and d = (1/4, 1/4). Here max|c_±| = 2, so d = 2d̂ and c_±ᵀd = 4p_±.
         # Neither cell constraint is binding. HiGHS solves a regularized QP to its tolerances.
         for Gx in ([0.0 1.0], sparse([0.0 1.0]))
-            st, dh, e, pp, pm = IntervalDStat._sc_cell([-2.0, -0.5], [0.0, 1.5], Gx, [-1.0], Inf)
+            Gtx = Matrix(transpose(Gx))
+            st, dh, e, pp, pm, vh = IntervalDStat._sc_cell([-2.0, -0.5], [0.0, 1.5], Gx, Gtx,
+                                                           [-1.0], Inf)
             @test st == :ok && e == 1
             @test isapprox(ldexp.(dh, e), [0.75, -0.75]; atol = 1e-5)
             @test isapprox(ldexp(pp, 2e), -1.125; atol = 1e-5) &&
                   isapprox(ldexp(pm, 2e), -1.125; atol = 1e-5)
-            st, dh, e, _, _ = IntervalDStat._sc_cell([-2.0, 1.5], [0.0, -0.5], Gx, [1.0], Inf)
+            # The stopping norm, from the multipliers, is ‖d‖.
+            @test isapprox(ldexp(vh, e), 0.75 * sqrt(2); atol = 1e-5)
+            st, dh, e, _, _, _ = IntervalDStat._sc_cell([-2.0, 1.5], [0.0, -0.5], Gx, Gtx,
+                                                        [1.0], Inf)
             @test st == :ok && isapprox(ldexp.(dh, e), [0.25, 0.25]; atol = 1e-5)
         end
-        @test IntervalDStat._sc_cell([0.0, 0.0], [0.0, 0.0], nothing, Float64[], Inf)[1] == :zero
+        @test IntervalDStat._sc_cell([0.0, 0.0], [0.0, 0.0], nothing, nothing, Float64[],
+                                     Inf)[1] == :zero
 
         # spurious_clarke_2d from 0, B = 1: the cell σ = −1 gives the step d = (3/4, −3/4), and
         # t = 1 passes test (7), to (f₋, f₊) = (−17/8, −1/8) from (−1, 1). At the new point no kink
-        # is active and the one cell gives the same d. Two QPs, then one; two first-order
+        # is active and the closed form gives the same d. Two QPs, then none; two first-order
         # evaluations; the endpoints at x⁰ and at one trial point.
         res = sign_cell_descent(get_problem("spurious_clarke_2d"), [0.0, 0.0]; B = 1.0,
                                 maxiter = 1)
         @test res.flag == :maxiter && res.iterations == 1
         @test isapprox(res.x, [0.75, -0.75]; atol = 1e-5)
-        @test res.qp_calls == 3 && res.grad_evals == 2 && res.f_evals == 2 && res.lp_calls == 0
+        @test res.qp_calls == 2 && res.grad_evals == 2 && res.f_evals == 2 && res.lp_calls == 0
         @test isapprox(res.f_lower, -2.125; atol = 1e-5) &&
               isapprox(res.f_upper, -0.125; atol = 1e-5)
 
@@ -1390,7 +1405,7 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
                                         x -> ones(1, 1), [0.0], [1.0], [0.0])
         res = sign_cell_descent(pk, [0.0]; B = 1.0, maxiter = 1)
         @test res.flag == :maxiter && res.iterations == 1 && isapprox(res.x, [2.0]; atol = 1e-5)
-        @test res.qp_calls == 3 && res.f_evals == 2
+        @test res.qp_calls == 2 && res.f_evals == 2
 
         # Three identical kinks active at 0: G = −5x + 3[−1,1]x, B = 1. Of the 8 sign patterns
         # only (−,−,−) and (+,+,+) are realizable. Pruning keeps both signs of the first kink
@@ -1421,7 +1436,7 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
 
         # abs_1d at 0.5: a = 0, so N = 1 and ℓ = 0, no kink is active, c_± = ±1, and d = 0.
         res = sign_cell_descent(get_problem("abs_1d"), [0.5]; B = 1.0, eps = 1e-6)
-        @test res.flag == :passed && res.iterations == 0 && res.qp_calls == 1 && res.f_evals == 0
+        @test res.flag == :passed && res.iterations == 0 && res.qp_calls == 0 && res.f_evals == 0
 
         # Toy ranking problem (sparse J). From a point with no tie the computed endpoints never
         # increase. From 0 all three kinks x₁ − x₂, x₁ − x₃, x₂ − x₃ are active. Of their 8 sign
@@ -1442,6 +1457,7 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
         end
         @test ok
         res = sign_cell_descent(q, zeros(3); B = Bq, eps = 1e-6, maxiter = 0)
+        # Six cells, each solved once: their norms are within the stop, so none is refined.
         @test res.flag in (:passed, :maxiter) && res.lp_calls == 12 && res.qp_calls == 6
 
         # A zero budget starts no evaluation and no QP.
@@ -1499,15 +1515,15 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
         @test near_active([1e308], fill(1.5e308, 1, 2), 1e-6, 1.0) == Int[]
         @test near_active([2.0^-501], fill(2.0^700, 1, 1), 2.0^-600, 2.0^-600) == [1]
         @test near_active([1.0, 2.0], [1.0 0.0; 0.0 1.0], 1.0, 1.0) == [1]
-        # The same case in the method, dense and sparse: no kink is active, so one cell is
-        # solved, with v = r g = (1.5, 1.5).
+        # The same case in the method, dense and sparse: no kink is active, so the closed form is
+        # used, with v = r g = (1.5, 1.5).
         G = 1.5e308
         for Jf in (x -> fill(G, 1, 2), x -> sparse(fill(G, 1, 2)))
             pf = IntervalCoefficientProblem("activity_norm_overflow", 2, 1, x -> x[1],
                                             x -> [1.0, 0.0], x -> [1e308 + G * (x[1] + x[2])],
                                             Jf, [0.0], [1e-308], [0.0, 0.0])
             res = sign_cell_descent(pf, [0.0, 0.0]; B = 1.0, maxiter = 0)
-            @test res.flag == :maxiter && res.lp_calls == 0 && res.qp_calls == 1
+            @test res.flag == :maxiter && res.lp_calls == 0 && res.qp_calls == 0
         end
 
         # abs(Int8(−128)) is −128, so `float` comes before `abs`. |b| = 128 > 64 is not
@@ -2288,14 +2304,20 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
     @testset "Experiment harness" begin
         specs = method_specs()
         @test [s.name for s in specs] ==
-              ["radius_repair", "prox_linear", "gh_steepest", "sign_cell", "gebken_peitz"]
+              ["radius_repair", "prox_linear", "weighted_sum", "gh_steepest", "sign_cell",
+               "gebken_peitz"]
         @test [s.version for s in specs] == [RADIUS_REPAIR_VERSION, PROX_LINEAR_VERSION,
+                                             PROX_LINEAR_VERSION,
                                              GH_STEEPEST_VERSION, SIGN_CELL_VERSION,
                                              GEBKEN_PEITZ_VERSION] &&
-              [s.needs_B for s in specs] == [true, true, false, true, false] &&
-              [s.eps for s in specs] == [1e-8, 1e-8, 1e-8, 1e-8, 1e-3]
+              [s.needs_B for s in specs] == [true, true, true, false, true, false] &&
+              [s.eps for s in specs] == [1e-8, 1e-8, 1e-8, 1e-8, 1e-8, 1e-3]
+        @test specs[2].params.gamma == 1.0 && specs[3].params.gamma == 0.5
+        @test occursin("|protocol=$(PROTOCOL_VERSION)|",
+                       config_identity(specs[1]; maxiter = 1, time_limit = 1.0,
+                                       B_rule = "unit").input)
 
-        # Identity: the five methods have distinct hashes, and eps, a parameter, maxiter, the
+        # Identity: the six methods have distinct hashes, and eps, a parameter, maxiter, the
         # time limit and the B rule each change the hash. A variant keeps the other parameters.
         ident(s; maxiter = 100, tl = 10.0, rule = "unit") =
             config_identity(s; maxiter = maxiter, time_limit = tl, B_rule = rule).hash
@@ -2306,8 +2328,8 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
         @test ident(with_params(rr; eps = 1e-6)) != h0 && ident(with_params(rr; lmax = 10)) != h0 &&
               ident(rr; maxiter = 101) != h0 && ident(rr; tl = 11.0) != h0 &&
               ident(rr; rule = "other") != h0
-        gp = with_params(specs[5]; radii = (0.1,))
-        @test gp.params.radii == (0.1,) && gp.params.c == 0.25 && ident(gp) != hs[5]
+        gp = with_params(specs[6]; radii = (0.1,))
+        @test gp.params.radii == (0.1,) && gp.params.c == 0.25 && ident(gp) != hs[6]
         @test_throws ArgumentError with_params(rr; lmaxx = 10)
         @test_throws ArgumentError with_params(rr; jmax = 10)     # the parameter of 1.3.4
         @test_throws ArgumentError with_params(rr; eps = -1.0)
@@ -2320,20 +2342,20 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
         pl = specs[2]
         @test with_params(pl; gamma = 1).params.gamma === 1.0 &&
               ident(with_params(pl; gamma = 1)) == hs[2]
-        gpv = with_params(specs[5]; radii = [0.1, 0.01, 0.001])
-        @test gpv.params.radii === (0.1, 0.01, 0.001) && ident(gpv) == hs[5]
+        gpv = with_params(specs[6]; radii = [0.1, 0.01, 0.001])
+        @test gpv.params.radii === (0.1, 0.01, 0.001) && ident(gpv) == hs[6]
         @test ident(with_params(rr; lambda_const = -0.0)) == h0 &&
               ident(with_params(rr; lmax = Int32(64))) == h0 &&
               ident(with_params(rr; eps = -0.0)) == ident(with_params(rr; eps = 0.0))
-        @test with_params(specs[5]; t0 = 2).params.t0 === 2.0 &&
-              with_params(specs[5]; t0 = nothing).params.t0 === nothing
+        @test with_params(specs[6]; t0 = 2).params.t0 === 2.0 &&
+              with_params(specs[6]; t0 = nothing).params.t0 === nothing
         @test_throws ArgumentError with_params(pl; gamma = "1")
         @test_throws ArgumentError with_params(rr; lmax = 1.5)
-        @test_throws ArgumentError with_params(specs[4]; prune = 1)
+        @test_throws ArgumentError with_params(specs[5]; prune = 1)
         @test_throws ArgumentError with_params(rr; eps_act = true)
-        @test_throws ArgumentError with_params(specs[5]; radii = (0.1, "a"))
+        @test_throws ArgumentError with_params(specs[6]; radii = (0.1, "a"))
         # The keys that the harness passes or hashes are refused as parameters.
-        for k in (:B, :eps, :maxiter, :time_limit, :track, :B_rule, :needs_B)
+        for k in (:B, :eps, :maxiter, :time_limit, :track, :B_rule, :needs_B, :protocol)
             @test_throws ArgumentError MethodSpec("x", "0.0.1", NamedTuple{(k,)}((1.0,)), 1e-8,
                                                   true, radius_repair)
         end
@@ -2347,9 +2369,9 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
                     (a = (1.0, NaN),), (a = (Inf,),))
             @test_throws ArgumentError MethodSpec("x", "0.0.1", bad, 1e-8, false, radius_repair)
         end
-        @test_throws ArgumentError with_params(specs[5]; t0 = Inf)
+        @test_throws ArgumentError with_params(specs[6]; t0 = Inf)
         @test_throws ArgumentError with_params(rr; eps_act = NaN)
-        @test_throws ArgumentError with_params(specs[5]; radii = (0.1, Inf))
+        @test_throws ArgumentError with_params(specs[6]; radii = (0.1, Inf))
         @test_throws ArgumentError MethodSpec("x|v1", "0.0.1", (a = 1,), 1e-8, false,
                                               radius_repair)
         @test_throws ArgumentError MethodSpec("x", "", (a = 1,), 1e-8, false, radius_repair)
@@ -2402,9 +2424,9 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
                 outs = [go(s, "t1") for s in specs]
                 @test all(o -> o.status == :done && o.error === nothing &&
                                o.result isa SolverResult && length(o.report.levels) == 4, outs)
-                @test nres() == 5 &&
-                      q1("SELECT COUNT(*) AS c FROM referee").c[1] == 20 &&
-                      q1("SELECT COUNT(*) AS c FROM configs").c[1] == 5 &&
+                @test nres() == 6 &&
+                      q1("SELECT COUNT(*) AS c FROM referee").c[1] == 24 &&
+                      q1("SELECT COUNT(*) AS c FROM configs").c[1] == 6 &&
                       q1("SELECT COUNT(*) AS c FROM history").c[1] ==
                       sum(length(o.result.history) for o in outs)
                 row = q1("SELECT B, x0_hash, error_msg, harness_version FROM results " *
@@ -2431,7 +2453,7 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
                 # The check runs in one read transaction with the check that
                 # the run is complete. A refusal rolls it back: otherwise the next
                 # call could not open its own transaction.
-                gh, pxl = specs[3], specs[2]
+                gh, pxl = specs[4], specs[2]
                 @test_throws ArgumentError go(gh, "t6"; B = 2.0)
                 o7 = go(gh, "t7"; B = 2.0, force = true)
                 @test o7.status == :done && go(gh, "t8"; B = 2.0).status == :skipped &&
@@ -2545,6 +2567,288 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
         wl = split(String(take!(wbuf)), '\n'; keepempty = false)
         @test length(wl) == 2 && occursin("method", wl[1]) && occursin("referee", wl[1]) &&
               occursin("threw: injected failure", wl[2])
+    end
+
+    # ── Protocol 2: solver-independent stops, rises of f₊, the residual along a run ─────────────
+    @testset "Stops without solver error" begin
+        # A smooth pair whose least slope norm, 5·10⁻⁸, is below HiGHS's tolerance: a = (0, 5·10⁻⁸)
+        # and s = (1, 0). β* = 0 and d = −a, exactly. With s = 0, d = −a as well. With a and s
+        # parallel, β* is clipped: a = (3, 0), s = (1, 0) gives β* = −1 and d = −(2, 0).
+        st, dh, e, pp, pm, vh = IntervalDStat._sc_smooth([0.0, 5e-8], [1.0, 0.0])
+        @test st == :closed && ldexp.(dh, e) == [0.0, -5e-8] && ldexp(vh, e) ≈ 5e-8 &&
+              ldexp(pp, 2e) ≈ -25e-16 && ldexp(pm, 2e) ≈ -25e-16
+        @test ldexp.(IntervalDStat._sc_smooth([1.0, 2.0], [0.0, 0.0])[2:3]...) == [-1.0, -2.0]
+        @test ldexp.(IntervalDStat._sc_smooth([3.0, 0.0], [1.0, 0.0])[2:3]...) == [-2.0, 0.0]
+        @test IntervalDStat._sc_smooth([0.0], [1.0])[1] == :zero
+
+        # One active kink, g = e₂, with a = (5·10⁻⁸, 0), s = (0, 1), q = e₂. In the cell σ = 1,
+        # c_± = a ± (0, 2), and the least-norm point is a itself, so ‖d_σ‖ = 5·10⁻⁸. The stopping
+        # norm from the multipliers does not fall below it, whatever HiGHS returns for d.
+        G1, Gt1 = [0.0 1.0], reshape([0.0, 1.0], 2, 1)
+        st, dh, e, _, _, vh = IntervalDStat._sc_cell([5e-8, 2.0], [5e-8, -2.0], G1, Gt1, [1.0], Inf)
+        @test st == :ok && ldexp(vh, e) >= 5e-8 * (1 - 1e-12)
+
+        # The step of a cell is the solver's direction, which lies in the cell. The point rebuilt
+        # from the multipliers need not: with c_± = (ε, 1) and the cell d₁ ≥ 0, the weights that
+        # leave ν = 0 give (−ε, −1).
+        for ε in (0.5, 1e-3, 1e-6, 3e-8)
+            c = [ε, 1.0]
+            st, dh, e, _, _, _ = IntervalDStat._sc_cell(c, copy(c), [1.0 0.0],
+                                                        reshape([1.0, 0.0], 2, 1), [1.0], Inf)
+            d = ldexp.(dh, e)
+            @test st == :ok && d[1] >= -1e-9 && isapprox(d, [0.0, -1.0]; atol = 1e-6)
+        end
+
+        # h = 10⁻⁷x + x²/2 with a constant radius, from x⁰ = 0 with N = 1 by the scale of a second
+        # variable: the gradient at the start is (10⁻⁷, 1). Prox-linear solves no QP and reaches
+        # the minimizer (−10⁻⁷, −1) in one step, and stops there with the value 0.
+        ps = IntervalCoefficientProblem("smooth_2d", 2, 1, x -> 1e-7 * x[1] + x[2] + dot(x, x) / 2,
+                                        x -> [1e-7, 1.0] .+ x, x -> [1.0], x -> zeros(1, 2), [0.0],
+                                        [1.0], [0.0, 0.0])
+        rs = prox_linear(ps, [0.0, 0.0]; B = 1.0)
+        @test rs.flag == :passed && rs.iterations == 1 && rs.qp_calls == 0 &&
+              rs.x == [-1e-7, -1.0] && rs.stop_value <= 1e-14
+        rc = sign_cell_descent(ps, [0.0, 0.0]; B = 1.0)
+        @test rc.flag == :passed && rc.qp_calls == 0 && isapprox(rc.x, [-1e-7, -1.0]; atol = 1e-15)
+
+        # The closed form is used only when no kink is crossed. φ = x − 1, r = 1, a = −3, B = 1,
+        # at 0: the step that keeps the sign is d = 3 + 1 = 4, beyond the kink, so the QP is
+        # solved, with the minimizer d = 2 of −3d + |d − 1| + d²/2. With a = 1/2, d = 1/2 crosses
+        # nothing. A kink at b = 0 is never closed.
+        cnt = RRCounters()
+        d1, s1, _, _ = prox_linear_step([-3.0], [-1.0], ones(1, 1), [1.0], 1.0, 1.0; counter = cnt)
+        @test s1 == :ok && cnt.qp >= 1 && isapprox(d1, [2.0]; atol = 1e-6)
+        cnt = RRCounters()
+        d2, s2, v2, r2 = prox_linear_step([0.5], [-1.0], ones(1, 1), [1.0], 1.0, 1.0;
+                                          scale = 1.0, counter = cnt)
+        @test s2 == :ok && cnt.qp == 0 && d2 == [0.5] && v2 ≈ 0.5 && r2 == v2
+        cnt = RRCounters()
+        d3, s3, v3, r3 = prox_linear_step([0.5], [0.0], ones(1, 1), [1.0], 1.0, 1.0;
+                                          scale = 1.0, counter = cnt)
+        @test s3 == :ok && cnt.qp >= 1 && abs(d3[1]) < 1e-6 && r3 < 1e-6
+
+        # The known-zero control. On the toy ranking problem (optimum at a kink for γ = 1, where
+        # three dependent kinks are active, and at a smooth point for γ = 1/2) the methods stop at
+        # the tolerance 10⁻⁸ of the experiments, and the common check confirms every stop at
+        # level 10⁻⁶. HiGHS alone returns a zero step here at a residual of 3.7·10⁻⁶.
+        dt = PairwiseData("toy", 3, [1, 1, 2], [2, 3, 3], [10, 20, 30], [7, 15, 10], [0, 1, 2])
+        qt, Bt = ranking_problem(dt; κ = 0.5), ranking_curvature_bound(dt; κ = 0.5)
+        for s in method_specs()
+            s.name in ("prox_linear", "weighted_sum", "sign_cell") || continue
+            rt = run_method(s, qt, [1.0, -1.0, 0.5]; B = Bt, maxiter = 1000, time_limit = 60.0)
+            lv = referee(qt, [1.0, -1.0, 0.5], rt; B = Bt).levels[2]
+            @test rt.flag == :passed && lv.eps == 1e-6 && lv.passed
+        end
+
+        # The policy counts the fallback solver apart.
+        cnt = RRCounters()
+        IntervalDStat._count_qp!(cnt, "qpasm")
+        IntervalDStat._count_qp!(cnt, "hipo")
+        @test cnt.qp == 2 && cnt.hipo == 1
+    end
+
+    # ρ₊ is a minimum over the feasible multipliers, so it never exceeds the residual of a known
+    # feasible point. HiGHS alone stops too early near the tolerance: without the refinement of
+    # `_min_residual` the check gives 4.5·10⁻⁶ on the first two problems, for a minimum below
+    # 7·10⁻⁹.
+    @testset "Residual near the tolerance" begin
+        # A feasible point of the problem of ρ₊ by least squares in (γ, u), with γ free or γ = 1,
+        # where its solution is feasible. Inf otherwise.
+        function feasible(pd)
+            M = hcat(pd.s, pd.Q)
+            y = -pinv(M) * pd.a
+            v = 0 <= y[1] <= 1 && maximum(abs, y[2:end]; init = 0.0) <= y[1] ?
+                norm(pd.a .+ M * y) : Inf
+            c = pd.a .+ pd.s
+            u = -pinv(pd.Q) * c
+            return min(v, maximum(abs, u; init = 0.0) <= 1 ? norm(c .+ pd.Q * u) : Inf)
+        end
+        sp = synthetic_problem(n = 50, K = 150, nA = 50, rank_A = 50, gamma = 0.5, curvature = 1.0,
+                               mu0 = 1.0, nonconvex = false, seed = 101)
+        for σ in (1, -1)
+            x0 = sp.plant.x .+ σ .* sp.plant.dir
+            r = prox_linear(sp.problem, x0; B = sp.B, time_limit = 60.0)
+            lv = referee(sp.problem, x0, r; B = sp.B).levels[2]
+            pd = point_data(sp.problem, r.x; ε = 1e-6, B = sp.B)
+            N = norm(model_data(sp.problem, x0)[1])
+            @test r.flag == :passed && lv.eps == 1e-6 && lv.passed
+            @test isfinite(feasible(pd)) && rho_plus(pd)[1] <= feasible(pd) * (1 + 1e-6) + 1e-14 * N
+        end
+        # Where HiGHS already had the minimum, the refinement changes nothing beyond rounding.
+        sk = synthetic_problem(n = 10, K = 10, nA = 10, rank_A = 5, gamma = 0.5, curvature = 0.0,
+                               mu0 = 1.0, nonconvex = false, seed = 101)
+        x0 = sk.plant.x .+ sk.plant.null_dir
+        r = radius_repair(sk.problem, x0; B = sk.B, time_limit = 60.0)
+        pd = point_data(sk.problem, r.x; ε = 1e-6, B = sk.B)
+        v, st = rho_plus(pd)
+        @test st == :ok && isapprox(v, feasible(pd); rtol = 1e-6)
+
+        # A planted minimum: a = −(s + 0.3 q) + δ e₃ with s = e₁, q = e₂, so ρ₊ = δ at γ = 1 and
+        # u = 0.3. With t free in [−1, 1] and |u| ≤ 1 the Clarke residual is δ as well.
+        for δ in (1e-5, 1e-7, 1e-9, 1e-11)
+            pd = PointData([-1.0, -0.3, δ], [1.0, 0.0, 0.0], reshape([0.0, 1.0, 0.0], 3, 1), [1])
+            @test rho_plus(pd)[1] ≈ δ rtol = 1e-2
+            @test clarke_residual(pd)[1] ≈ δ rtol = 1e-2
+        end
+        # A deadline that has passed still starts no solve.
+        cnt = RRCounters()
+        pd = PointData([-1.0, -0.3, 1e-9], [1.0, 0.0, 0.0], reshape([0.0, 1.0, 0.0], 3, 1), [1])
+        @test rho_plus(pd; deadline = 0.0, counter = cnt)[2] == :no_time && cnt.qp == 0
+    end
+
+    @testset "Rises of f₊ and checkpoints" begin
+        # The weighted sum can raise f₊: h = −3x/4 + x²/2, w = |1 + x|, from 0 with B = 1. The
+        # exact step for m + w/2 is 1/4. f₊ rises from 1 to 35/32, and f₋ falls from −1 to −45/32.
+        pw = IntervalCoefficientProblem("rise_upper", 1, 1, x -> -0.75x[1] + x[1]^2 / 2,
+                                        x -> [-0.75 + x[1]], x -> [1 + x[1]], x -> ones(1, 1),
+                                        [0.0], [1.0], [0.0])
+        ws = method_specs()[3]
+        res = run_method(ws, pw, [0.0]; B = 1.0, maxiter = 10, time_limit = 30.0)
+        rep = referee(pw, [0.0], res; B = 1.0)
+        @test res.x == [0.25] && rep.rise_upper_step ≈ 3 / 32 && rep.rise_upper_start ≈ 3 / 32 &&
+              rep.rise_lower_step == 0 && rep.rise_lower_start == 0
+
+        @test checkpoint_iterates(0) == [0] && checkpoint_iterates(3) == 0:3 &&
+              checkpoint_iterates(64) == 0:64 && checkpoint_iterates(65) == 0:65 &&
+              checkpoint_iterates(300) == [0:64; 128; 256; 300] &&
+              checkpoint_iterates(128) == [0:64; 128]
+        # One row per iterate and level. The last agrees with the referee at the final point, the
+        # times increase, and at the start the residual is 1/4: ∇m = −3/4, ∇w = 1, N = 3/4 and
+        # ρ₊ = 0 at β = 3/4, so the start passes, as f₋ and f₊ have slopes of opposite signs.
+        cps = checkpoints(pw, [0.0], res; B = 1.0)
+        @test [(c.k, c.eps) for c in cps] == [(k, ε) for k in 0:1 for ε in CHECKPOINT_LEVELS]
+        @test all(c -> c.status == :ok && c.passed, cps) && cps[1].elapsed == 0 &&
+              cps[end].elapsed > 0
+        sp = synthetic_problem(; n = 3, K = 6, nA = 4, rank_A = 2, seed = 7)
+        x0 = sp.plant.x .+ sp.plant.dir
+        r = run_method(method_specs()[2], sp.problem, x0; B = sp.B, maxiter = 30, time_limit = 30.0)
+        c = checkpoints(sp.problem, x0, r; B = sp.B)
+        L = referee(sp.problem, x0, r; B = sp.B).levels
+        for (row, lev) in zip(c[end-1:end], L[1:2])
+            @test row.k == r.iterations && row.nactive == lev.nactive && row.passed == lev.passed &&
+                  isapprox(row.residual, min(lev.rho_plus, lev.rho_minus); rtol = 1e-6, atol = 1e-9)
+        end
+        # No time left: every solve is refused, and ρ₋ alone remains. An untracked run is refused.
+        c0 = checkpoints(sp.problem, x0, r; B = sp.B, time_limit = 0.0)
+        @test all(q -> q.status in (:ok, :no_time), c0) && length(c0) == length(c)
+        u = prox_linear(sp.problem, x0; B = sp.B, maxiter = 2)
+        @test_throws ArgumentError checkpoints(sp.problem, x0, u; B = sp.B)
+
+        # The harness stores the checkpoints and the planted point, and a run without all its
+        # checkpoint rows is not complete.
+        mktempdir() do dir
+            db = open_db(joinpath(dir, "cp.db"))
+            try
+                q1(sql) = IntervalDStat.DataFrame(IntervalDStat.DBInterface.execute(db, sql))
+                go(id) = run_and_record!(db, ws, sp.problem, x0, "x0"; B = sp.B, B_rule = "unit",
+                                         maxiter = 20, time_limit = 30.0, run_id = id,
+                                         xstar = sp.plant.x)
+                o = go("a")
+                row = q1("SELECT * FROM results")
+                n = q1("SELECT COUNT(*) AS c FROM checkpoints").c[1]
+                @test o.status == :done && row.protocol == [PROTOCOL_VERSION] &&
+                      row.n_checkpoints == [n] &&
+                      n == 2 * length(checkpoint_iterates(o.result.iterations))
+                fs = endpoints(sp.problem, sp.plant.x)
+                @test row.dist_start[1] ≈ norm(x0 .- sp.plant.x) &&
+                      row.dist_final[1] ≈ norm(o.result.x .- sp.plant.x) &&
+                      row.dist_min[1] <= min(row.dist_start[1], row.dist_final[1]) &&
+                      row.f_lower_star[1] ≈ fs[1] && row.f_upper_star[1] ≈ fs[2] &&
+                      row.qp_fallbacks == [o.result.qp_fallbacks]
+                @test go("b").status == :skipped
+                @test export_checkpoints_csv(db, joinpath(dir, "cp.csv")) == n
+                IntervalDStat.DBInterface.execute(db, "DELETE FROM checkpoints WHERE k = 0")
+                @test go("c").status == :done && go("d").status == :skipped
+                @test_throws DimensionMismatch run_and_record!(db, ws, sp.problem, x0, "x0";
+                    B = sp.B, B_rule = "unit", maxiter = 20, time_limit = 30.0, run_id = "e",
+                    xstar = [0.0])
+            finally
+                close(db)
+            end
+        end
+
+        # A run stored without its planted point, or with another one, is not complete.
+        mktempdir() do dir
+            db = open_db(joinpath(dir, "plant.db"))
+            try
+                go(xs) = run_and_record!(db, ws, sp.problem, x0, "x0"; B = sp.B, B_rule = "unit",
+                                         maxiter = 3, time_limit = 30.0, run_id = "p", xstar = xs)
+                @test go(nothing).status == :done && go(nothing).status == :skipped
+                @test go(sp.plant.x).status == :done && go(sp.plant.x).status == :skipped
+                @test go(sp.plant.x .+ 1).status == :done && go(sp.plant.x .+ 1).status == :skipped
+                @test_throws ArgumentError go(fill(NaN, 3))
+
+                # f± = h ± 1 with strict local minima at (1, 0) and (−1, 0). Both are at distance √2
+                # from the start (0, 1) and have the endpoints [−1, 1], so only the point itself
+                # tells them apart. One step moves towards (−1, 0).
+                h(x) = (x[1]^2 - 1)^2 / 4 + x[2]^2 / 2 + x[2]^4 / 4 + x[1] * x[2]^2 / 4
+                ∇h(x) = [x[1] * (x[1]^2 - 1) + x[2]^2 / 4, x[2] + x[2]^3 + x[1] * x[2] / 2]
+                two = IntervalCoefficientProblem("two_minima", 2, 1, h, ∇h, x -> ones(1),
+                                                 x -> zeros(1, 2), zeros(1), ones(1), [0.0, 1.0])
+                go2(xs) = run_and_record!(db, ws, two, two.x0, "x0"; B = 100.0, B_rule = "unit",
+                                          maxiter = 1, time_limit = 30.0, run_id = "q", xstar = xs)
+                stored() = IntervalDStat.DataFrame(IntervalDStat.DBInterface.execute(db, """
+                    SELECT dist_start, f_lower_star, f_upper_star, dist_final FROM results
+                    WHERE problem = 'two_minima'"""))
+                @test go2([1.0, 0.0]).status == :done && go2([1.0, 0.0]).status == :skipped
+                a = stored()
+                @test go2([-1.0, 0.0]).status == :done && go2([-1.0, 0.0]).status == :skipped
+                b = stored()
+                @test a[:, 1:3] == b[:, 1:3] && b.dist_final[1] < a.dist_final[1]
+            finally
+                close(db)
+            end
+        end
+    end
+
+    @testset "Outcome tables" begin
+        # The rises: a relative threshold, and nothing for a missing or a non-finite value.
+        @test rose(2e-9, 0.0) && !rose(1e-9, 0.0) && rose(1.1e-6, -999.0) && !rose(0.9e-6, 999.0) &&
+              !rose(missing, 0.0) && !rose(NaN, 0.0)
+        row(; kw...) = merge((passed = 0, rho_minus = 1.0, rho_plus = 1e-9,
+                              rho_plus_status = "ok"), NamedTuple(kw))
+        @test final_residual(row()) == 1e-9 && ismissing(final_residual(nothing)) &&
+              final_residual(row(rho_plus_status = "time_limit")) == 1.0 &&
+              ismissing(final_residual(row(rho_minus = missing, rho_plus = missing)))
+        # No verdict: no row, or no pass while ρ₊ was not computed. A pass by ρ₋ is a verdict.
+        @test unassessed(nothing) && unassessed(row(rho_plus_status = "time_limit")) &&
+              !unassessed(row()) && !unassessed(row(passed = 1, rho_plus_status = "time_limit"))
+
+        # Two methods on the problem where the weighted sum raises f₊ by 3/32 and lowers f₋: it
+        # stops at 1/4. Radius repair raises neither endpoint. A run that is not stored, and one
+        # stored with another B, are left out.
+        pw = IntervalCoefficientProblem("rise_upper", 1, 1, x -> -0.75x[1] + x[1]^2 / 2,
+                                        x -> [-0.75 + x[1]], x -> [1 + x[1]], x -> ones(1, 1),
+                                        [0.0], [1.0], [0.0])
+        mktempdir() do dir
+            db = open_db(joinpath(dir, "out.db"))
+            try
+                rows = []
+                for s in (method_specs()[1], method_specs()[3])
+                    o = run_and_record!(db, s, pw, [0.0], "x0"; B = 1.0, B_rule = "unit",
+                                        maxiter = 50, time_limit = 30.0, run_id = "o")
+                    @test o.status == :done
+                    run = (hash = o.hash, problem = pw, init = "x0", x0 = [0.0], B = 1.0)
+                    push!(rows, (label = "toy", method = s.name,
+                                 runs = [run, merge(run, (init = "x1",)), merge(run, (B = 2.0,))]))
+                end
+                push!(rows, (label = "empty", method = "none", runs = []))
+                io = IOBuffer()
+                t = outcome_table(db, io, rows)
+                rr, ws1 = t.table
+                @test length(t.table) == 2 && rr.N == 1 && ws1.N == 1
+                @test ws1.rise_upper == 1 && ws1.max_upper ≈ 3 / 32 && ws1.rise_lower == 0
+                @test rr.rise_upper == 0 && rr.rise_lower == 0
+                @test ws1.ref6 == 1 && ws1.unassessed == 0 && ws1.below == [1, 1, 1] &&
+                      ws1.attained == [1, 1, 1] && all(isfinite, ws1.attain_time)
+                M = t.flags[("weighted_sum", "passed")]
+                @test sum(M; dims = 2) == reshape([1, 1], 2, 1) && M[2, 1] == 1
+                s = String(take!(io))
+                @test occursin("rise+", s) && occursin("weighted_sum", s) && !occursin("empty", s)
+            finally
+                close(db)
+            end
+        end
     end
 
     # s10: random first-order data at endpoint-Clarke-critical points (stat_tests.jl).
@@ -2806,6 +3110,52 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
             rep = referee(p, zeros(2), r; B = 4.0)
             @test r.iterations == 0 && r.cpu_time > 0 && rep.time > 0
         end
+    end
+
+    @testset "Spurious points (s35)" begin
+        @test IntervalDStat._exact_rank([1.0 2.0; 2.0 4.0]) == 1 &&
+              IntervalDStat._exact_rank([0.0 1.0; 1.0 0.0; 1.0 1.0]) == 2 &&
+              IntervalDStat._exact_rank(zeros(2, 3)) == 0
+        for (n, m) in ((4, 2), (10, 5), (10, 9)), δ in (0.125, 1.0), seed in 1:3
+            sp = spurious_problem(; n = n, m = m, delta = δ, seed = seed)
+            p, pd = sp.problem, sp.data
+            a, b, J = model_data(p, sp.xstar)
+            near = near_active(b, J, 0.0, 0.0)
+            qd = point_data(a, b, J, p.r, near)
+            # The computed data at x* are the data drawn: the m kinks active, φ₀ = 1.
+            @test near == collect(2:m+1) && qd.a == pd.a && qd.s == pd.s && qd.Q == pd.Q
+            # Clarke-critical, and not LU d-stationary, by the multipliers and by the LP.
+            @test maximum(abs, sp.info.u) == sp.info.t * (1 + δ) <= 1
+            @test clarke_residual(pd)[1] <= 1e-9 * norm(a)
+            lt = lp_test(pd)
+            @test !lt.stationary && lt.status in (:ok, :infeasible_or_unbounded) && lt.value < 1
+            @test rho_plus(pd)[1] > 1e-6 * norm(a)
+        end
+        # Paired across δ: the same Q, s and t. The same arguments give the same problem.
+        p1 = spurious_problem(n = 10, m = 5, delta = 0.125, seed = 2)
+        p2 = spurious_problem(n = 10, m = 5, delta = 1.0, seed = 2)
+        @test p1.data.Q == p2.data.Q && p1.data.s == p2.data.s && p1.info.t == p2.info.t &&
+              p1.problem.name != p2.problem.name
+        @test spurious_problem(n = 10, m = 5, delta = 1.0, seed = 2).problem.name ==
+              p2.problem.name
+        dp = spurious_dependent_problem(n = 5, m = 10, seed = 1)
+        @test dp.info.omega < 1 && dp.info.draws >= 1 && rank(dp.data.Q) == 5 &&
+              clarke_residual(dp.data)[1] <= 1e-9 * norm(dp.data.a)
+        st = spurious_starts(p1, 2)
+        @test first.(st) == ["xstar", "rho1e-07", "rho1e-04", "rho1e-01"] &&
+              st[1][2] == zeros(10) && all(i -> isapprox(norm(st[i][2]), (0, 1e-7, 1e-4, 1e-1)[i];
+                                                         rtol = 1e-12), 2:4)
+        # Radius repair leaves x*, lowering both endpoints. The gH method stops there at once.
+        specs = Dict(s.name => s for s in method_specs())
+        go(name) = run_method(specs[name], p2.problem, p2.xstar; B = p2.B, maxiter = 5,
+                              time_limit = 30.0)
+        rr, gh = go("radius_repair"), go("gh_steepest")
+        fs = endpoints(p2.problem, p2.xstar)
+        @test rr.iterations >= 1 && rr.f_lower < fs[1] && rr.f_upper < fs[2]
+        @test gh.flag == :passed && gh.iterations == 0
+        @test_throws ArgumentError spurious_problem(n = 5, m = 5, delta = 1.0, seed = 1)
+        @test_throws ArgumentError spurious_problem(n = 5, m = 4, delta = 0.1, seed = 1)
+        @test_throws ArgumentError spurious_dependent_problem(n = 5, m = 5, seed = 1)
     end
 
     # ── s30: the table `instances`, its export, the variants of study S ─────────────────────────

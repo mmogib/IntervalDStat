@@ -122,7 +122,9 @@ q(db, sql, args = ()) = DataFrame(DBI.execute(db, sql, args))
 
 # `--only=s10,s20,…` (default all five), `--db=PATH` and `--out=DIR`.
 function parse_args(args)
-    only, dbpath = collect(BENCHES), IntervalDStat.DB_PATH
+    # The tables and figures are those of release v1.0.0, so they read its database.
+    only = collect(BENCHES)
+    dbpath = joinpath(IntervalDStat.JCODE_ROOT, "results", "experiments.db")
     for a in args
         if startswith(a, "--only=")
             only = String.(split(a[8:end], ","))

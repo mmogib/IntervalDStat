@@ -29,7 +29,9 @@
 # treated as active. Every value comes from floating-point data and floating-point solvers. None is
 # a certificate in exact arithmetic.
 
-const REFEREE_VERSION  = "1.2.0"         # 1.2.0: time limits, reuse of identical levels.
+const REFEREE_VERSION  = "1.4.0"         # 1.4.0: small residuals refined (`_min_residual`).
+                                         # 1.3.0: the rises of f₊. 1.2.0: time limits, reuse of
+                                         # identical levels.
                                          # 1.1.2: residual QPs by active set, then HiPO.
 const REFEREE_DEFAULTS = (eps_list = (0.0, 1e-6, 1e-4, 1e-2), tol = 1e-8, max_cells = 10,
                           max_entries = 4_000_000, time_limit = 30.0, solve_limit = 5.0)
@@ -109,6 +111,7 @@ The referee's report on one run.
 - `rise_lower_step`: the largest increase of f₋ from one iterate to the next, along
   x⁰, x¹, …, x̂. `rise_lower_start`: the largest f₋(x^k) − f₋(x⁰) along the same sequence. Both
   are at least 0, and NaN when the run made iterations but kept no history.
+- `rise_upper_step`, `rise_upper_start`: the same for f₊.
 - `dist_bound`, `dist_status`: dist(0, ∂f₊(x̂))/κ with the exact active set, or NaN and
   `:not_requested` without κ, or NaN and `:invalid` when the data at x̂ are not finite, or NaN and
   a budget status. Valid only when f₊ is κ-strongly convex.
@@ -133,6 +136,8 @@ struct RefereeReport
     lu_improves::Bool
     rise_lower_step::Float64
     rise_lower_start::Float64
+    rise_upper_step::Float64
+    rise_upper_start::Float64
     dist_bound::Float64
     dist_status::Symbol
     time::Float64
@@ -163,17 +168,18 @@ function _active_rank(Jt, active::AbstractVector{Int}, n::Int)
     return rank(M[1:rows, :]; rtol = max(rows, n) * eps())
 end
 
-# The largest one-step rise of f₋ along x⁰, x¹, …, x̂, and its largest rise above f₋(x⁰). Both are
+# The largest one-step rise of an endpoint along x⁰, x¹, …, x̂, and its largest rise above the
+# value at x⁰, for the history field `field` (:f_lower or :f_upper). Both are
 # at least 0 (NaN propagates). NaN when the run made iterations but kept no history.
-function _lower_rises(fl0::Real, fl_end::Real, res::SolverResult)
-    seq = Float64[fl0]
+function _endpoint_rises(f0::Real, f_end::Real, res::SolverResult, field::Symbol)
+    seq = Float64[f0]
     if res.iterations > 0
         isempty(res.history) && return (NaN, NaN)
-        append!(seq, (h.f_lower for h in res.history))
+        append!(seq, (getfield(h, field) for h in res.history))
     end
-    push!(seq, fl_end)
+    push!(seq, f_end)
     step = maximum(seq[i+1] - seq[i] for i in 1:length(seq)-1)
-    start = maximum(seq) - fl0
+    start = maximum(seq) - f0
     return (max(step, 0.0), max(start, 0.0))
 end
 
@@ -243,7 +249,7 @@ the run (`track = true`) and its per-iteration `f_lower`. The referee counts no 
 against the method.
 
 Budget. Every solve of one call ends by one deadline, `time_limit ≥ 0` seconds after the call
-starts, and each solve is also capped at `solve_limit > 0` seconds. The two attempts of one
+starts, and each solve is also capped at `solve_limit > 0` seconds. All the solves of one
 residual QP (`rho_plus`) share one cap. `Inf` means no limit, and a zero `time_limit` starts no
 solve. The work runs in this order: the quantities without a solver (endpoints, rises, ρ₋, η,
 ranks), then ρ₊ and the LP test at every level, the distance bound, the Clarke residual and
@@ -304,7 +310,8 @@ function referee(p::IntervalCoefficientProblem, x0::AbstractVector, res::SolverR
     fl0, fu0 = endpoints(p, x0)
     fl, fu = endpoints(p, x)
     improves = fl <= fl0 && fu <= fu0 && (fl < fl0 || fu < fu0)
-    rstep, rstart = _lower_rises(fl0, fl, res)
+    rstep, rstart = _endpoint_rises(fl0, fl, res, :f_lower)
+    ustep, ustart = _endpoint_rises(fu0, fu, res, :f_upper)
 
     # The active set of each level. `slot[j]` is the index of its set among the distinct ones in
     # `pds`, or 0 when level j is not evaluated (then `skipped[j]` is its record).
@@ -371,6 +378,115 @@ function referee(p::IntervalCoefficientProblem, x0::AbstractVector, res::SolverR
                          _budget(L.cell_status), levels)
 
     return RefereeReport(REFEREE_VERSION, tolf, κf, mc, tl, sl, N, scale, levels, fl, fu,
-                         fl - fl0, fu - fu0, improves, rstep, rstart, dist, std, elapsed_since(c0),
+                         fl - fl0, fu - fu0, improves, rstep, rstart, ustep, ustart, dist, std,
+                         elapsed_since(c0),
                          cnt.lp + cnt.qp, complete)
+end
+
+# ============================================================================
+# The residual along a run
+# ============================================================================
+
+# The activity levels of the checkpoints, and the last iterate up to which every iterate is taken.
+const CHECKPOINT_LEVELS = (0.0, 1e-6)
+const CHECKPOINT_DENSE  = 64
+
+"""
+    CheckpointRow
+
+The residual of the common check at one iterate and one activity level ε: the iterate k (0 is the
+start), ε, the time at which the method reached the iterate (0 at the start), |A_ε|, the residual
+min(ρ₊, ρ₋)/N, whether the point passes the check at this level, and the status: `:ok`;
+`:invalid` or `:too_large` as in `RefereeLevel`; or a status of ρ₊ that is not `:ok`, in which
+case the residual is ρ₋/N, an upper bound on the value.
+"""
+struct CheckpointRow
+    k::Int
+    eps::Float64
+    elapsed::Float64
+    nactive::Int
+    residual::Float64
+    passed::Bool
+    status::Symbol
+end
+
+"""
+    checkpoint_iterates(K) -> Vector{Int}
+
+The iterates of a run of K iterations at which the residual is computed: 0 to
+min(K, $CHECKPOINT_DENSE), then 2^j < K, then K.
+"""
+function checkpoint_iterates(K::Integer)
+    K >= 0 || throw(ArgumentError("need K ≥ 0"))
+    ks = collect(0:min(Int(K), CHECKPOINT_DENSE))
+    j = 2 * CHECKPOINT_DENSE
+    while j < K
+        push!(ks, j)
+        j *= 2
+    end
+    K > CHECKPOINT_DENSE && push!(ks, Int(K))
+    return ks
+end
+
+"""
+    checkpoints(p, x0, res; B, tol, time_limit = 60.0, solve_limit, max_entries)
+        -> Vector{CheckpointRow}
+
+The residual of the common check at the iterates `checkpoint_iterates(res.iterations)` of a tracked
+run, at the levels `CHECKPOINT_LEVELS`, with the pass rule of `referee` (its LP test is not used).
+It is computed after the run and is not part of the method's time. The first iterate at which a
+residual is small is the first one observed, not the first one reached: iterates between two
+checkpoints are not examined. `time_limit` covers the whole call, and the rows it does not reach
+have the status `:no_time`. A run that made iterations but kept no iterates is refused.
+"""
+function checkpoints(p::IntervalCoefficientProblem, x0::AbstractVector, res::SolverResult;
+                     B::Real, tol::Real = REFEREE_DEFAULTS.tol, time_limit::Real = 60.0,
+                     solve_limit::Real = REFEREE_DEFAULTS.solve_limit,
+                     max_entries::Integer = REFEREE_DEFAULTS.max_entries)
+    Bf = Float64(B)
+    (Bf > 0 && isfinite(Bf)) || throw(ArgumentError("need finite B > 0 in Float64"))
+    K = res.iterations
+    (length(res.history) == K && all(h -> length(h.x) == p.n, res.history)) ||
+        throw(ArgumentError("the run kept no iterates: run it with track = true"))
+    D = time() + Float64(time_limit)
+    N = norm(model_data(p, x0)[1])
+    isfinite(N) || throw(ArgumentError("∇m(x⁰) is not finite"))
+    scale = N > 0 ? N : 1.0
+    rows = CheckpointRow[]
+    for k in checkpoint_iterates(K)
+        x = k == 0 ? Vector{Float64}(x0) : res.history[k].x
+        el = k == 0 ? 0.0 : res.history[k].elapsed
+        a, b, J = model_data(p, x)
+        Jt = _transpose(J)
+        valid = all(isfinite, a) && all(isfinite, b) && _allfinite(J)
+        ℓ = valid ? norm(a) / Bf : NaN
+        seen, last = nothing, nothing                # the active set and the values of level 0
+        for ε in CHECKPOINT_LEVELS
+            if !valid || (ε > 0 && !isfinite(ℓ))
+                push!(rows, CheckpointRow(k, ε, el, -1, NaN, false, :invalid))
+                continue
+            end
+            active = ε == 0 ? near_active(b, J, 0.0, 0.0; Jt = Jt) :
+                              near_active(b, J, ε, ℓ; Jt = Jt)
+            if active != seen
+                last = _checkpoint_value(a, b, J, p, active, Jt, scale, Float64(tol), D,
+                                         solve_limit, max_entries)
+                seen = active
+            end
+            push!(rows, CheckpointRow(k, ε, el, length(active), last...))
+        end
+    end
+    return rows
+end
+
+# (residual, passed, status) of one checkpoint and one active set.
+function _checkpoint_value(a, b, J, p, active, Jt, scale, tol, D, cap, max_entries)
+    length(active) * length(a) <= max_entries || return (NaN, false, :too_large)
+    pd = point_data(a, b, J, p.r, active; Jt = Jt)
+    _finite(pd) || return (NaN, false, :invalid)
+    ρm = rho_minus(pd)
+    ρp, st = rho_plus(pd; deadline = _solve_deadline(D, cap))
+    v = (st == :ok ? min(ρm, ρp) : ρm) / scale
+    η = collinear_eta(pd)
+    return (v, v <= tol || (η !== nothing && abs(η) >= 1 - tol), st)
 end

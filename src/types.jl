@@ -86,6 +86,7 @@ struct SolverResult
     stop_value::Float64         # last stopping test. radius_repair: the smaller of ρ₋/N and,
                                 # when computed, ρ₊/N, N = ‖∇m(x⁰)‖; an upper bound on
                                 # min(ρ₊, ρ₋)/N. Other solvers state theirs in their docstrings.
+    qp_fallbacks::Int           # QP solves by the fallback solver (HiPO), included in qp_calls
 end
 
 # ============================================================================
@@ -120,11 +121,12 @@ function make_result(;
         scan_calls::Int = 0,
         solver_failures::Int = 0,
         stop_value::Float64 = NaN,
+        qp_fallbacks::Int = 0,
     )
     return SolverResult(
         converged, iterations, f_evals, cpu_time, x, flag, history,
         f_lower, f_upper, grad_evals, lp_calls, qp_calls, scan_calls, solver_failures,
-        stop_value,
+        stop_value, qp_fallbacks,
     )
 end
 
