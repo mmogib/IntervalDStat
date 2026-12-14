@@ -80,8 +80,8 @@
 #     model. The step is the solver's d̂, which meets the cell rows up to HiGHS's feasibility
 #     tolerance. The line search tests the endpoints themselves, so an error there can cost
 #     halvings but cannot raise an endpoint.
-#   - Refinement. The active-set solver returns d̂ = 0 for solutions up to about 10⁻⁵, since the
-#     objective gains too little. So when the stopping norm v̂ of a cell, in the scaled variables,
+#   - Refinement. The active-set solver can end optimal with d̂ essentially zero for solutions up to
+#     about 10⁻⁵. So when the stopping norm v̂ of a cell, in the scaled variables,
 #     is below `_SC_REFINE` but above the stop, its QP is solved once more with d̂ and û divided
 #     by ρ, the power of two with ρ ≤ v̂ < 2ρ, that is, with the cost 1/ρ on û. The smaller
 #     of the two norms is used, and the better of the two directions d̂.

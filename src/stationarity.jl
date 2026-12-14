@@ -445,8 +445,8 @@ end
 # of the last attempt. `counter`, if given, is an object with an integer field `qp`, raised by
 # one for each solve started (untyped, since `RRCounters` is defined later).
 #
-# Refinement. HiGHS stops when the objective, here the squared residual, gains too little, so a
-# small minimum comes out too large: 4·10⁻⁶ in place of 7·10⁻⁹ on one synthetic problem. While the
+# Refinement. HiGHS can end optimal although a small correction is left, so a small minimum comes
+# out too large: 4·10⁻⁶ in place of 7·10⁻⁹ on one synthetic problem. While the
 # residual v of the scaled data is below _RES_REFINE and above _RES_FLOOR, where rounding takes
 # over, the QP is posed again around the point found, in the unit ω with ω ≤ v < 2ω, at most
 # _RES_PASSES times, and as long as the residual at least halves. The refinement uses the

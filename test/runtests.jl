@@ -2599,6 +2599,13 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
             @test st == :ok && d[1] >= -1e-9 && isapprox(d, [0.0, -1.0]; atol = 1e-6)
         end
 
+        # The unit of the prox-linear step changes the scaling only. d + 2|t + d| + d²/2 has its
+        # minimizer at the kink d = −t, since the slopes there are −1 − t and 3 − t.
+        for t in (1e-4, 1e-6), unit in (2.0^-14, 2.0^-21)
+            d, st, _, _ = prox_linear_step([1.0], [t], ones(1, 1), [2.0], 1.0, 1.0; unit = unit)
+            @test st == :ok && isapprox(d[1], -t; atol = 2e-7)
+        end
+
         # h = 10⁻⁷x + x²/2 with a constant radius, from x⁰ = 0 with N = 1 by the scale of a second
         # variable: the gradient at the start is (10⁻⁷, 1). Prox-linear solves no QP and reaches
         # the minimizer (−10⁻⁷, −1) in one step, and stops there with the value 0.
@@ -3153,6 +3160,32 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
         fs = endpoints(p2.problem, p2.xstar)
         @test rr.iterations >= 1 && rr.f_lower < fs[1] && rr.f_upper < fs[2]
         @test gh.flag == :passed && gh.iterations == 0
+
+        # Here B = 1 makes the prox-linear model exact, so F = m + γw has one minimizer, and every
+        # start must reach it, also the one at distance 10⁻⁴ from the kinks. The stop takes the
+        # kinks with |b_k| ≤ ρ‖g_k‖, ρ = max(10⁻⁶‖∇m(x)‖, 10⁻⁸N)/B, as active. With its multipliers
+        # y and residual vN, |φ_k| ≥ y_kφ_k and the strong convexity of F give
+        # F(x) − min F ≤ 2γρ Σ_k r_k‖g_k‖ + (vN)²/2.
+        for (n, m, δ, seed) in ((10, 5, 1.0, 2), (10, 9, 1.0, 2), (50, 25, 1.0, 1),
+                                (50, 49, 0.125, 5)), γ in (1.0, 0.5)
+            sp = spurious_problem(; n = n, m = m, delta = δ, seed = seed)
+            p, F = sp.problem, x -> sum(endpoints(sp.problem, x) .* ((1 - γ) / 2, (1 + γ) / 2))
+            starts = last.(spurious_starts(sp, seed))
+            rs = [prox_linear(p, x0; B = sp.B, gamma = γ, maxiter = 50, time_limit = 30.0,
+                              track = true) for x0 in starts]
+            @test [r.flag for r in rs] == fill(:passed, 4)
+            @test maximum(r -> r.iterations, rs) <= 5
+            passed = [L.passed for (r, x0) in zip(rs, starts)
+                      for L in referee(p, x0, r; B = sp.B).levels if L.eps == 1e-6]
+            @test passed == fill(true, 4)
+            bound = maximum(zip(rs, starts)) do (r, x0)
+                a, _, J = model_data(p, r.x)
+                vN = 1e-8 * norm(model_data(p, x0)[1])
+                ρ = max(1e-6 * norm(a), vN) / sp.B
+                2γ * ρ * sum(p.r[k] * norm(J[k, :]) for k in 1:p.K) + vN^2 / 2
+            end
+            @test maximum(r -> F(r.x), rs) - minimum(r -> F(r.x), rs) <= bound
+        end
         @test_throws ArgumentError spurious_problem(n = 5, m = 5, delta = 1.0, seed = 1)
         @test_throws ArgumentError spurious_problem(n = 5, m = 4, delta = 0.1, seed = 1)
         @test_throws ArgumentError spurious_dependent_problem(n = 5, m = 5, seed = 1)

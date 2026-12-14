@@ -49,11 +49,18 @@
 #     certificate: it treats the kinks within that distance as active, which is a slightly larger
 #     model than that of the check, and no bound on the error of the solver enters it. The common
 #     check judges every final point in any case.
-#   - Refinement. The active-set solver stops when the objective gains too little: in the units
-#     below it returns u = 0 for steps up to about 10⁻⁵, far above eps = 10⁻⁸. So when its step is
-#     within the stop, or does not move x, while the residual is above eps, the subproblem is solved
-#     once more with N replaced by the residual (times N) in the choice of δ. The step sought is
-#     then of unit size. The run goes on with the result of the second solve.
+#   - Refinement. The active-set solver can suppress a small correction: it ends optimal with a step
+#     that is essentially zero while the exact step is not. In the units below this was seen for
+#     steps up to about 3·10⁻⁵, far above eps = 10⁻⁸, and the same steps were found in smaller
+#     units. So when its step is within the stop, or does not move x, while the residual is above
+#     eps, the subproblem is solved once more with N replaced by the residual (times N) in the
+#     choice of δ. At a point without kinks nearby the step sought is then of unit size. Next to a
+#     kink it is not: the residual can be of size 1 while the kink, and the minimizer on it, is at
+#     distance 10⁻⁴. So while the two still disagree, the subproblem is solved again in smaller
+#     units, each 2⁻⁷ times the last, at most `_PL_REFINE` = 4 refinements in all. The unit only
+#     scales the variables, so each is the same subproblem. If the first refinement does not end
+#     optimal, its status counts as for any subproblem. A later one that does not leaves the last
+#     result in place. This is a heuristic, with no guarantee that the step found is accurate.
 #
 # The QP is solved in scaled variables.
 # HiGHS treats a cost or bound of size 10²⁰ or more as infinite and a
@@ -135,10 +142,12 @@
 # remains is the accuracy of the QP solve to HiGHS's tolerances. The common referee checks every
 # returned point.
 
-const PROX_LINEAR_VERSION  = "1.7.0"   # 1.7.0: the QP policy of the check, the residual from the
+const PROX_LINEAR_VERSION  = "1.8.0"   # 1.8.0: refinement in smaller units next to a kink.
+                                       # 1.7.0: the QP policy of the check, the residual from the
                                        # multipliers, the closed form when no kink is crossed
 const PROX_LINEAR_DEFAULTS = (gamma = 1.0, eps_act = 1e-6)
 
+const _PL_REFINE = 4    # the refinements of one subproblem, at most
 const _QP_CAP   = 1e15    # costs and bounds passed to HiGHS stay below this (its limit: 10²⁰)
 const _QP_SMALL = 1e-12   # HiGHS's small_matrix_value, set to its least allowed value
 const _QP_REG   = _RES_REG  # HiGHS's qp_regularization_value λ of the first attempt (step 1)
@@ -535,11 +544,15 @@ function prox_linear(p::IntervalCoefficientProblem, x0::AbstractVector;
         end
         d, st, v, vr = prox_linear_step(a, b, J, p.r, γ, Bf; scale = scale, deadline = deadline,
                                         eps_act = εa, stop_eps = ϵ, counter = cnt)
-        if st == :ok && ϵ < vr < Inf && (v <= ϵ || x .+ d == x)
-            # The solver's step says stop, the residual does not: refine once (header).
-            d, st, v, vr = prox_linear_step(a, b, J, p.r, γ, Bf; scale = scale,
-                                            deadline = deadline, eps_act = εa, stop_eps = ϵ,
-                                            unit = vr * scale, counter = cnt)
+        unit = vr * scale
+        for j in 1:_PL_REFINE
+            # The solver's step says stop, the residual does not: refine (header).
+            (st == :ok && ϵ < vr < Inf && (v <= ϵ || x .+ d == x)) || break
+            new = prox_linear_step(a, b, J, p.r, γ, Bf; scale = scale, deadline = deadline,
+                                   eps_act = εa, stop_eps = ϵ, unit = unit, counter = cnt)
+            (j == 1 || new[2] == :ok) || break
+            d, st, v, vr = new
+            unit *= 2.0^-7
         end
         if st == :no_time || st == :time_limit
             flag = :time_limit
