@@ -2,36 +2,35 @@
 # s70_tables: the tables of Section 6, from the saved results (no plotting)
 # ============================================================================
 #
-# Every table of Section 6 from results/experiments.db, read-only, with no method run again. The
-# shared rules (cohorts, referee levels, residual, rises, controls) are in s70_common.jl. Each
-# table is a LaTeX tabular for \input in Section 6 (or an additional output, not in the paper),
-# whose caption stays in the LaTeX source, except `benchmarks`: a longtable, which holds its own
-# caption and label. The file names and every label are in the words of the paper.
+# Every table of Section 6 from results/experiments_v2.db, read-only, with no method run again.
+# The shared rules (cohorts, referee levels, residual, rises, controls) are in s70_common.jl. Each
+# table is a LaTeX tabular for \input in Section 6, whose caption stays in the LaTeX source, except
+# `benchmarks`: a longtable, which holds its own caption and label. The file names and every label
+# are in the words of the paper.
 #   s10: `stationarity_full_rank`, the Clarke-critical instances that are not LU d-stationary,
-#     at full rank, split by the mode of v where range(Q) is a proper subspace;
-#     `stationarity_lower_rank`, the lower ranks (an additional output, not in the paper).
-#   s20: `examples`, the 20 runs on the examples.
-#   s30, s40, s50: `benchmarks`, the condensed table of the main text, one block per family and
-#     one row per method, with radius repair also by size (needs all three). Additional outputs,
-#     not in the paper: `synthetic`, `ranking`, `response_surface`, one per benchmark, one row per
-#     group and method; `synthetic_variants` (s30 S); `ranking_reference`; `sushi_point`, one
-#     SUSHI point in full; `nist_points`, the final points of the NIST runs. One CSV per benchmark
-#     with every column per setting (and start) and method, its headers and values in words
-#     (`public_csv`).
+#     at full rank, split by the mode of v where range(Q) is a proper subspace.
+#   s20: `examples`, the 23 runs on the examples.
+#   s35: `spurious`, the runs from the spurious points, one row per method.
+#   s30, s40, s50: `benchmarks`, one block per family and one row per method, with radius repair
+#     also by size, and the variants of s30 S beside their methods on the base setting.
+#   s30, s35, s40, s50: `flags`, the terminations of each method against the final residual at
+#     level 10⁻⁶, over the runs of `spurious` and `benchmarks` without the variants.
 #
 # Usage:  cd jcode && julia --project=. scripts/s70_tables.jl [flags]
-#   --only=s10,s20,s30,s40,s50   the outputs of these scripts only (default all five)
-#   --db=PATH                    read the database at PATH instead of results/experiments.db
+#         julia --project=. scripts/s70_tables.jl --only=s10 --db=results/experiments.db
+#   --only=s10,s20,s30,s35,s40,s50   the outputs of these scripts only (default all but s10,
+#                                whose rows are in the database of release v1.0.0: the second
+#                                line). `benchmarks` needs s30, s40 and s50, `flags` also s35.
+#   --db=PATH                    read the database at PATH instead of results/experiments_v2.db
 #   --out=DIR                    write every output, the log included, under DIR instead
 #
-# Output: output/tables/*.tex (the names above), output/tables/supplement_synthetic.csv,
-#         supplement_ranking.csv, supplement_response_surface.csv, the console and
+# Output: output/tables/*.tex (the names above), the console and
 #         results/logs/log_s70_tables_<timestamp>.txt, which lists each output with its cohort and
 #         counts.
 # ============================================================================
 
 include(joinpath(@__DIR__, "s70_common.jl"))
-using CSV, Dates
+using Dates
 
 tablepath(name) = joinpath(tables_dir(), name * ".tex")
 
@@ -110,17 +109,11 @@ function tables_s10(tee, db)
     head = ["\$n\$ & \$m\$ & rank & \$v\$ & \$\\sigma=0\$ & \$\\sigma=1/4\$ & \$\\sigma=1\$ " *
             "& \$\\sigma=4\$ \\\\"]
     full = [(n, m, min(n, m)) for n in (2, 5, 10, 20) for m in (1, 2, 4, 8, 12)]
-    low = [(n, m, ρ) for n in (2, 5, 10, 20) for m in (1, 2, 4, 8, 12)
-           for ρ in unique((1, cld(min(n, m), 2), min(n, m))) if ρ < min(n, m)]
     b1, k1, u1 = t1_rows(A, full)
     emit(tee, "stationarity_full_rank", tabular("rrrlrrrr", head, b1, k1),
          "s10 study A at full rank, $u1 instances")
-    b2, k2, u2 = t1_rows(A, low)
-    emit(tee, "stationarity_lower_rank", tabular("rrrlrrrr", head, b2, k2),
-         "s10 study A below full rank, $u2 instances")
-    u1 + u2 == nrow(A) || error("s10: Table 1 uses $(u1 + u2) of the $(nrow(A)) rows of study A")
-    println(tee, "    study A: $(nrow(A)) rows, all in Table 1 or its lower-rank table. ",
-            "Undecided: $(count(v -> !(isequal(v, 0) || isequal(v, 1)), A.decision)).")
+    println(tee, "    study A: $(nrow(A)) rows. Undecided: ",
+            "$(count(v -> !(isequal(v, 0) || isequal(v, 1)), A.decision)).")
 end
 
 # ============================================================================
@@ -142,14 +135,11 @@ function least_level(x)
     return x.unas > 0 ? "unassessed" : "none"
 end
 
-# The largest one-step change along a path: negative when every step lowered the value.
-largest_rise(f) = length(f) < 2 || any(ismissing, f) ? missing : maximum(diff(Float64.(f)))
-
-# Table 2: no flag column (all 20 runs stop by their own test, which is checked), no
-# initial endpoint values (the log gives them, for the caption), one start column.
+# Table 2: no flag column (the caption names the one run that does not stop by its own test), no
+# initial endpoint values (the log gives them, for the caption), one start column. The weighted
+# sum has no run on the example with a ridge, whose B is not global; no other run may be missing.
 function tables_s20(tee, db, R)
-    all(==("passed"), R.flag) || error("s20: a run did not stop by its own test")
-    head = [" & & & & & & & \\multicolumn{2}{c}{largest one-step change} \\\\",
+    head = [" & & & & & & & \\multicolumn{2}{c}{largest one-step rise} \\\\",
             "\\cmidrule(lr){8-9}",
             "example & start & method & iterations & \$f_-(\\hat x)\$ & \$f_+(\\hat x)\$ & " *
             "least passing level & \$f_-\$ & \$f_+\$ \\\\"]
@@ -159,209 +149,127 @@ function tables_s20(tee, db, R)
         first = true
         for m in METHODS
             sel = R[(R.problem .== prob) .& (R.init_point .== start) .& (R.method .== m), :]
+            (nrow(sel) == 0 && m == "weighted_sum" && prob == "mondal_ghosh_2d") && continue
             nrow(sel) == 1 || error("s20: $(nrow(sel)) runs of $m on $prob from $start")
             x = sel[1, :]
-            pa = stored_path(db, x)
-            r(c) = x.iterations == 0 ? "--" : texnum(largest_rise(pa[!, c]))
+            x.flag == "passed" ||
+                println(tee, "    $m on $prob from $start ends with $(x.flag) (for the caption)")
+            r(v) = x.iterations == 0 ? "--" : texnum(v)
             st = "\$" * replace(start, "x=" => "x^0=") * "\$"
             first && println(tee, @sprintf("    %s from %s: f₋(x⁰) = %.4f, f₊(x⁰) = %.4f",
-                                           prob, start, pa.f_lower[1], pa.f_upper[1]))
+                                           prob, start, x.fl0, x.fu0))
             push!(body, [first ? S20_TEX[prob] : "", first ? st : "",
                          METHOD_TEX[m], string(x.iterations),
                          mm(@sprintf("%.4f", x.f_lower)), mm(@sprintf("%.4f", x.f_upper)),
-                         least_level(x), r(:f_lower), r(:f_upper)])
+                         least_level(x), r(x.rise_lower_step), r(x.rise_upper_step)])
             first = false
         end
     end
-    emit(tee, "examples", tabular("lllrrrlrr", head, body, breaks), "s20, all 20 runs")
+    emit(tee, "examples", tabular("lllrrrlrr", head, body, breaks), "s20, all $(nrow(R)) runs")
 end
 
 # ============================================================================
-# Section 6.4, s30, s40, s50
+# Section 6.4, s35
 # ============================================================================
 
-# The per-benchmark tables, an additional output, not in the paper. "Levels not assessed" counts
-# levels, not runs.
-const MAIN_HEAD = [
-    " & & & & \\multicolumn{5}{c}{passes at level \$\\varepsilon\$} & & " *
-    "\\multicolumn{3}{c}{active kinks of a pass at level 0} & & " *
-    "\\multicolumn{4}{c}{other terminations} & \\\\",
-    "\\cmidrule(lr){5-9}\\cmidrule(lr){11-13}\\cmidrule(lr){15-18}",
-    "group & method & runs & own stops & \$0\$ & \$10^{-6}\$ & \$10^{-4}\$ & \$10^{-2}\$ & " *
-    "some & levels not assessed & none & independent & dependent & " *
-    "level-0 residual \$\\le 10^{-6}\$ & time limit & iteration cap & numerical failure & " *
-    "other & median time (s) \\\\"]
+const NEAR_STARTS = ("rho1e-07", "rho1e-04")
 
-# One row of a per-benchmark table. A cost-only row shows no passes (s40, N = 1000).
-function main_row(label, m, s, cost::Bool)
-    dash(v) = cost ? "--" : string(v)
-    return [label, METHOD_TEX[m], string(s.N), string(s.stop), dash(s.pass_0), dash(s.pass_1e6),
-            dash(s.pass_1e4), dash(s.pass_1e2), dash(s.any_pass), string(s.unassessed),
-            dash(s.pass0_smooth), dash(s.pass0_indep), dash(s.pass0_dep), dash(s.res_1e6),
-            string(s.time_limit), string(s.maxiter), string(s.numerical_failure),
-            string(s.other_total), texnum(s.time_med)]
-end
+const SPURIOUS_HEAD = [
+    " & \\multicolumn{2}{c}{from \$x^*\$} & near & \\multicolumn{6}{c}{all runs} \\\\",
+    "\\cmidrule(lr){2-3}\\cmidrule(l){5-10}",
+    " & stops & ends & starts: & Clarke- & passes & LU- & \\multicolumn{2}{c}{rises} & " *
+    "median \\\\",
+    "\\cmidrule(lr){8-9}",
+    "method & there & there & ends near & critical & at \$10^{-6}\$ & better & \$f_-\$ & " *
+    "\$f_+\$ & time (s) \\\\"]
 
-function main_table(R, order, gtex)
-    body, breaks = Vector{String}[], Int[]
-    for gname in order
-        G = R[R.group .== gname, :]
-        nrow(G) == 0 && continue
-        isempty(body) || push!(breaks, length(body) + 1)
-        first = true
-        for m in method_order(G)
-            g = G[G.method .== m, :]
-            push!(body, main_row(first ? gtex[gname] : "", m, stats(g), all(g.costonly)))
-            first = false
-        end
+# Per method: from x*, the stops there by the method's own test, at iteration 0, and the other
+# runs that end exactly at x*; from x* + ρu with ρ ≤ 10⁻⁴, the runs that end within 2ρ of x*; over
+# all runs, the final points whose Clarke residual at level 10⁻⁶ is at most the tolerance but
+# which fail the check there, the passes at 10⁻⁶, LU-better, the rises and the median time.
+function tables_s35(tee, R)
+    starts = Set(R.init_point)
+    starts == Set(["xstar", "rho1e-07", "rho1e-04", "rho1e-01"]) ||
+        error("s35: the starts are $(collect(starts))")
+    any(R.errored) && error("s35: a run threw")
+    body = Vector{String}[]
+    for m in METHODS
+        g = R[R.method .== m, :]
+        xs = g[g.init_point .== "xstar", :]
+        nr = g[[s in NEAR_STARTS for s in g.init_point], :]
+        s = stats(g)
+        push!(body, string.([
+            count(x -> x.flag == "passed" && x.iterations == 0, eachrow(xs)),
+            count(x -> x.flag != "passed" && isequal(x.dist_final, x.dist_start), eachrow(xs)),
+            count(x -> x.dist_final <= 2x.dist_start, eachrow(nr)),
+            count(x -> finite(x.clarke6) && x.clarke6 <= TOL && isequal(x.pass_1e6, false),
+                  eachrow(g)),
+            s.pass_1e6, s.lu, s.rise_lower, s.rise_upper]))
+        pushfirst!(body[end], METHOD_TEX[m])
+        push!(body[end], texnum(s.time_med))
     end
-    return tabular("ll" * "r"^17, MAIN_HEAD, body, breaks)
-end
-
-const SUPP_NAME = Dict("s30" => "synthetic", "s40" => "ranking", "s50" => "response_surface")
-
-# The CSV files name the families, settings, starts, methods and columns in words, in plain text
-# The computation keeps the internal keys, and only the written copy changes.
-const FAMILY_TEXT = Dict("A" => "sizes", "B" => "one factor at a time", "K" => "dependent starts",
-                         "S" => "sensitivity", "R" => "SUSHI", "P" => "generated graphs",
-                         "N" => "NIST", "G" => "generated designs")
-const START_TEXT = Dict("zero" => "x0 = 0", "+perm" => "random ranking",
-                        "blocks" => "block start", "centre" => "centre", "+u" => "+u",
-                        "-u" => "-u", "axis_sig" => "axis, significant factor",
-                        "axis_ns" => "axis, not significant factor")
-const CSV_HEAD = merge(Dict(
-    :study => "family", :setting => "setting", :init_point => "start", :method => "method",
-    :control => "control", :cost_only => "cost_only", :N => "runs", :stop => "own_stops",
-    :pass_0 => "passes_level_0", :pass_1e6 => "passes_level_1e-6",
-    :pass_1e4 => "passes_level_1e-4", :pass_1e2 => "passes_level_1e-2",
-    :any_pass => "passes_some_level", :own_no_pass => "own_stops_no_pass",
-    :unassessed => "levels_not_assessed", :pass0_smooth => "passes_level_0_no_active_kink",
-    :pass0_indep => "passes_level_0_independent_kinks",
-    :pass0_dep => "passes_level_0_dependent_kinks",
-    :res_1e4 => "residual_level_0_at_most_1e-4", :res_1e6 => "residual_level_0_at_most_1e-6",
-    :res_1e8 => "residual_level_0_at_most_1e-8", :res_missing => "residual_level_0_missing",
-    :time_limit => "time_limit", :maxiter => "iteration_cap",
-    :numerical_failure => "numerical_failure", :other_total => "other_termination",
-    :stagnation => "stagnation", :direction_cap => "direction_iteration_cap",
-    :cell_cap => "sign_cell_cap", :error => "run_error", :rise => "runs_lower_endpoint_rose",
-    :rise_max => "largest_lower_endpoint_rise", :outside => "final_points_outside_design_box"),
-    Dict(Symbol(k, "_", q) => "$(w)_$(v)"
-         for (k, w) in ("time" => "time_s", "iter" => "iterations",
-                        "grad" => "gradient_evaluations", "lp" => "linear_programs",
-                        "qp" => "quadratic_programs", "scan" => "scans"),
-             (q, v) in ("med" => "median", "q1" => "lower_quartile", "q3" => "upper_quartile")))
-
-# METHOD_TEX without LaTeX: an en dash, the scalarization in Unicode, 10^{-k} as 1e-k, no math
-# delimiters.
-method_text(m) = replace(replace(replace(METHOD_TEX[m], "--" => "–",
-                                         "\$(f_-+3f_+)/4\$" => "(f₋ + 3f₊)/4"),
-                                 r"\$10\^\{(-\d+)\}\$" => s"1e\1"), "\$" => "")
-
-# The written copy of a CSV file of `supplement`. The variants of s30 S run on the base setting of
-# B. The control of s30 K has independent kinks, so it is not named a dependent start.
-function public_csv(D)
-    P = copy(D)
-    P.setting = [s == "S" ? "base" : replace(v, "ρ=" => "rank=", r" ind$" => " individual")
-                 for (s, v) in zip(D.study, D.setting)]
-    P.study = [s == "K" && c ? "independent kinks, control" : FAMILY_TEXT[s]
-               for (s, c) in zip(D.study, D.control)]
-    :init_point in propertynames(P) && (P.init_point = [START_TEXT[v] for v in D.init_point])
-    P.method = [method_text(m) for m in D.method]
-    left = setdiff(propertynames(P), keys(CSV_HEAD))
-    isempty(left) || error("no public name for the columns $left")
-    return rename(P, [c => Symbol(CSV_HEAD[c]) for c in propertynames(P)
-                      if CSV_HEAD[c] != String(c)])
-end
-
-# One CSV row per setting (and start, for s40 and s50) and method, with every column. The column
-# `outside` is kept only where it is set (s50).
-function supplement(tee, R, bench; by_start::Bool)
-    keys = by_start ? [:study, :setting, :init_point, :method] : [:study, :setting, :method]
-    rows = NamedTuple[]
-    for g in groupby(R, keys; sort = true)
-        lead = NamedTuple{Tuple(keys)}(Tuple(g[1, k] for k in keys))
-        push!(rows, merge(lead, (control = all(g.control), cost_only = all(g.costonly)),
-                          stats(DataFrame(g))))
-    end
-    D = DataFrame(rows)
-    all(ismissing, D.outside) && select!(D, Not(:outside))
-    mkpath(supp_dir())
-    path = joinpath(supp_dir(), "supplement_$(SUPP_NAME[bench]).csv")
-    b, e = splitext(path)
-    CSV.write(b * ".tmp" * e, public_csv(D))
-    mv(b * ".tmp" * e, path; force = true)
-    println(tee, "  ", path, ": $bench, $(length(rows)) rows ",
-            "over $(nrow(R)) runs")
-end
-
-function tables_s30(tee, db, R)
-    main = R[R.study .!= "S", :]
-    emit(tee, "synthetic", main_table(main, GROUP_ORDER["s30"], GROUP_TEX),
-         "s30 A, B and K, $(nrow(main)) runs, the K control (K = ρ = 5) apart")
-    # The sensitivity table: the five methods on the base setting of B beside the variants of S.
-    sens = R[((R.study .== "B") .& (R.setting .== "base")) .| (R.study .== "S"), :]
-    sens.group = [x.study == "S" ? "variants" : "defaults" for x in eachrow(sens)]
-    emit(tee, "synthetic_variants",
-         main_table(sens, ["defaults", "variants"],
-                    Dict("defaults" => "one factor, base setting", "variants" => "variants")),
-         "s30 B base and S, $(nrow(sens)) runs")
-    supplement(tee, R, "s30"; by_start = false)
+    emit(tee, "spurious", tabular("@{}lrrrrrrrrr@{}", SPURIOUS_HEAD, body, Int[]),
+         "s35, $(nrow(R)) runs")
 end
 
 # ============================================================================
-# The condensed table of the main text
+# Section 6.4, s30, s40, s50: the benchmarks
 # ============================================================================
 
-# The families: unions of the groups of the per-benchmark tables, over the runs compared (no
-# control, no cost-only run, no variant of s30 S). Radius repair is also given by size in the
-# families of SIZE_ROWS.
+# The families: unions of the groups of the benchmarks, over the runs compared (no control, no
+# variant of s30 S). Radius repair is also given by size in the families of SIZE_ROWS.
 const FAMILIES = [
     ("sizes", "s30", ["A, n = 5", "A, n = 20", "A, n = 50"]),
     ("one factor", "s30", ["B"]),
     ("dependent starts", "s30", ["K, ρ = 2", "K, ρ = 5"]),
+    ("independent kinks, \$K=5\$ at rank \$5\$", "s30", ["K, control"]),
     ("SUSHI", "s40", ["R, zero", "R, +perm", "R, blocks"]),
     ("generated graphs", "s40", ["P, zero", "P, +perm", "P, blocks"]),
     ("NIST", "s50", ["N"]),
-    ("generated designs", "s50", ["G, p = 3", "G, p = 5", "G, p = 10", "G, p = 20", "G, p = 40",
-                                  "G, null"])]
+    ("generated designs", "s50", ["G, p = 3", "G, p = 5", "G, p = 10", "G, p = 20", "G, null"])]
 const SIZE_ROWS = ("sizes", "generated designs")
 const SIZE_TEX = Dict("A, n = 5" => "\$n=5\$", "A, n = 20" => "\$n=20\$",
                       "A, n = 50" => "\$n=50\$", "G, p = 3" => "\$p=3\$", "G, p = 5" => "\$p=5\$",
                       "G, p = 10" => "\$p=10\$", "G, p = 20" => "\$p=20\$",
-                      "G, p = 40" => "\$p=40\$", "G, null" => "null model")
+                      "G, null" => "null model")
+const VARIANTS_FAMILY = "variants, base setting"
 
-# The condensed table is a longtable, so that it can break across pages with its header repeated.
-# A longtable holds its own caption, so this caption is written here, not in the paper's source.
+# The table is a longtable, so that it can break across pages with its header repeated. A
+# longtable holds its own caption, so this caption is written here, not in the paper's source.
 # Each family is a block under an italic heading row, and the rows inside a block carry
 # \nopagebreak, so a page breaks only between families. The continued pages have no foot rule,
 # since the rule between families already closes them.
-const CONDENSED_CAPTION =
-    "The benchmarks: runs per method, terminations, passes of the common check and median\n" *
-    "elapsed time. Own stops are stops by the method's own test. The residual is that of the " *
-    "common\ncheck at level \$0\$. Control runs are left out."
+const BENCH_CAPTION = """
+The benchmarks: runs per method, stops by the method's own test, runs cut by the time
+limit, passes of the common check at level \$0\$, at level \$10^{-6}\$ and at some level, runs in which
+\$f_-\$ or \$f_+\$ rose in one iteration by more than \$10^{-9}(1+|f(x^0)|)\$, final points that are
+LU-better than the start, and median elapsed times: to the first checkpoint with a residual at most
+\$10^{-8}\$, over the runs that reach one (--: none), and of the whole run. Control runs are left
+out. The variants run on the base setting of one factor at a time."""
 
-const CONDENSED_HEAD = [
-    " & & & \\multicolumn{2}{c}{passes at} & & level-0 & " *
-    "\\multicolumn{4}{c}{other terminations} & \\\\",
-    "\\cmidrule(lr){4-5}\\cmidrule(lr){8-11}",
-    " & & own & level & some & own stop, & residual & time & iteration & numerical & & " *
-    "median \\\\",
-    "method & runs & stops & 0 & level & no pass & \$\\le 10^{-6}\$ & limit & cap & failure & " *
-    "other & time (s) \\\\"]
+const BENCH_HEAD = [
+    " & & own & time & \\multicolumn{3}{c}{passes at level} & \\multicolumn{2}{c}{rises} & " *
+    "LU- & \\multicolumn{2}{c}{median time (s)} \\\\",
+    "\\cmidrule(lr){5-7}\\cmidrule(lr){8-9}\\cmidrule(l){11-12}",
+    "method & runs & stops & limit & \$0\$ & \$10^{-6}\$ & some & \$f_-\$ & \$f_+\$ & better & " *
+    "to \$10^{-8}\$ & total \\\\"]
 
-condensed_row(mlabel, s) =
-    [mlabel, string(s.N), string(s.stop), string(s.pass_0), string(s.any_pass),
-     string(s.own_no_pass), string(s.res_1e6), string(s.time_limit), string(s.maxiter),
-     string(s.numerical_failure), string(s.other_total), texnum(s.time_med)]
+function bench_row(label, g)
+    s = stats(g)
+    s.unassessed == 0 || error("benchmarks: $label has levels not assessed")
+    return vcat([label], string.([s.N, s.stop, s.time_limit, s.pass_0, s.pass_1e6, s.any_pass,
+                                  s.rise_lower, s.rise_upper, s.lu]),
+                [texnum(s.t8_med), texnum(s.time_med)])
+end
 
 # The longtable of `blocks`, a vector of (family, rows).
-function condensed_longtable(blocks)
+function bench_longtable(blocks)
     io = IOBuffer()
     ncol = length(blocks[1][2][1])
-    print_head() = (println(io, "\\toprule"); foreach(l -> println(io, l), CONDENSED_HEAD);
+    print_head() = (println(io, "\\toprule"); foreach(l -> println(io, l), BENCH_HEAD);
                     println(io, "\\midrule"))
     println(io, "\\begin{longtable}{@{}l", "r"^(ncol - 1), "@{}}")
-    println(io, "\\caption{", CONDENSED_CAPTION, "}\\label{tab:benchmarks}\\\\")
+    println(io, "\\caption{", BENCH_CAPTION, "}\\label{tab:benchmarks}\\\\")
     print_head()
     println(io, "\\endfirsthead")
     println(io, "\\caption[]{(continued)}\\\\")
@@ -381,163 +289,77 @@ function condensed_longtable(blocks)
     return String(take!(io))
 end
 
-function condensed_table(tee, Rs)
+compared(R) = R[[!x.control && !x.variant for x in eachrow(R)], :]
+
+function bench_table(tee, Rs)
     blocks, counts = Tuple{String,Vector{Vector{String}}}[], String[]
     for (fam, bench, groups) in FAMILIES
-        R = Rs[bench]
-        F = R[[g in groups for g in R.group], :]
-        (any(F.control) || any(F.costonly) || any(F.study .== "S")) &&
-            error("condensed table: $fam holds a control, cost-only or variant run")
+        F = compared(Rs[bench])
+        F = F[[g in groups for g in F.group], :]
         n = [count(==(m), F.method) for m in METHODS]
         (n[1] > 0 && all(==(n[1]), n)) ||
-            error("condensed table: $fam has unequal runs per method, $n")
+            error("benchmarks: $fam has unequal runs per method, $n")
         rows = Vector{String}[]
         for m in METHODS
             g = F[F.method .== m, :]
-            s = stats(g)
-            s.unassessed == 0 || error("condensed table: $fam, $m has levels not assessed")
-            push!(rows, condensed_row(METHOD_TEX[m], s))
+            push!(rows, bench_row(METHOD_TEX[m], g))
             if m == "radius_repair" && fam in SIZE_ROWS
                 for gname in groups
-                    push!(rows, condensed_row("\\quad " * SIZE_TEX[gname],
-                                              stats(g[g.group .== gname, :])))
+                    push!(rows, bench_row("\\quad " * SIZE_TEX[gname], g[g.group .== gname, :]))
                 end
             end
         end
         push!(blocks, (fam, rows))
         push!(counts, "$fam $(n[1])")
     end
-    emit(tee, "benchmarks", condensed_longtable(blocks),
-         "runs per method: " * join(counts, ", "))
-end
-
-# The s40 target: on each instance where prox-linear's `zero` run stopped by its own test, its
-# final point is the reference. Over every run on those instances: the Euclidean distance to it
-# and the signed gaps in both endpoints.
-function target_table(tee, db, R)
-    elig = Dict{String,Any}()
-    for x in eachrow(R[(R.method .== "prox_linear") .& (R.init_point .== "zero") .&
-                       .!R.costonly, :])
-        x.flag == "passed" || continue
-        elig[x.problem] = (pt = stored_point(db, "s40", x), fl = x.f_lower, fu = x.f_upper)
-    end
-    T = R[[!x.costonly && !x.errored && haskey(elig, x.problem) for x in eachrow(R)], :]
-    T.dist = [norm(stored_point(db, "s40", x) .- elig[x.problem].pt) for x in eachrow(T)]
-    T.gap_lower = [x.f_lower - elig[x.problem].fl for x in eachrow(T)]
-    T.gap_upper = [x.f_upper - elig[x.problem].fu for x in eachrow(T)]
-    head = [" & & & \\multicolumn{3}{c}{median, to the reference point} \\\\",
-            "\\cmidrule(lr){4-6}",
-            "group & method & runs & distance & \$\\Delta f_-\$ & \$\\Delta f_+\$ \\\\"]
-    body, breaks = Vector{String}[], Int[]
-    for gname in GROUP_ORDER["s40"]
-        G = T[T.group .== gname, :]
-        nrow(G) == 0 && continue
-        isempty(body) || push!(breaks, length(body) + 1)
-        first = true
-        for m in method_order(G)
-            g = G[G.method .== m, :]
-            push!(body, [first ? GROUP_TEX[gname] : "", METHOD_TEX[m], string(nrow(g)),
-                         texnum(med(g.dist)), texnum(med(g.gap_lower)), texnum(med(g.gap_upper))])
-            first = false
+    # The variants beside the default of their method, on the base setting of s30 B.
+    R = Rs["s30"]
+    base = R[(R.group .== "B") .& (R.setting .== "base"), :]
+    rows = Vector{String}[]
+    for m in unique(first.(split.(VARIANTS, " ")))
+        d = base[base.method .== m, :]
+        push!(rows, bench_row(METHOD_TEX[m], d))
+        for (v, label) in VARIANT_TEX
+            startswith(v, m * " ") || continue
+            g = R[R.method .== v, :]
+            nrow(g) == nrow(d) || error("benchmarks: $v has $(nrow(g)) runs, $m $(nrow(d))")
+            push!(rows, bench_row("\\quad " * label, g))
         end
     end
-    ninst = length(unique(R.problem[.!R.costonly]))
-    push!(breaks, length(body) + 1)
-    push!(body, ["\\multicolumn{6}{l}{instances with a reference point: " *
-                 "$(length(elig)) of $ninst}"])
-    emit(tee, "ranking_reference", tabular("llrrrr", head, body, breaks),
-         "s40 without N = 1000, $(nrow(T)) runs on $(length(elig)) of $ninst instances")
+    push!(blocks, (VARIANTS_FAMILY, rows))
+    push!(counts, "$VARIANTS_FAMILY $(nrow(base) ÷ length(METHODS))")
+    emit(tee, "benchmarks", bench_longtable(blocks), "runs per method: " * join(counts, ", "))
 end
 
-# `sushi_point`, an additional output, not in the paper: SUSHI A with all 5000 respondents, from
-# `zero`: radius repair beside the reference.
-function tied_groups(x)
-    v = x .+ 0.0                              # −0.0 == 0.0, one group
-    groups = [findall(==(u), v) for u in unique(v)]
-    groups = filter(g -> length(g) >= 2, groups)
-    return isempty(groups) ? "none" :
-           join(["\\{" * join(g, ", ") * "\\}" for g in groups], ", ")
-end
+# ============================================================================
+# Section 6.4: terminations against the final residual
+# ============================================================================
 
-function lu_compare(a, b)
-    a == b && return "equal"
-    (a[1] <= b[1] && a[2] <= b[2]) && return "radius repair lower"
-    (b[1] <= a[1] && b[2] <= a[2]) && return "reference lower"
-    return "incomparable"
-end
+const FLAGS_HEAD = [" & & & \\multicolumn{4}{c}{final residual at level \$10^{-6}\$} \\\\",
+                    "\\cmidrule(l){4-7}",
+                    "method & termination & runs & \$\\le10^{-8}\$ & \$\\le10^{-6}\$ & " *
+                    "\$\\le10^{-4}\$ & larger \\\\"]
 
-function sushi_table(tee, db, R)
-    full = R[[x.generator == "sushi_pairs" && x.init_point == "zero" && x.args.set == "a" &&
-              x.args.respondents == 5000 for x in eachrow(R)], :]
-    pick(m) = (s = full[full.method .== m, :]; nrow(s) == 1 ? s[1, :] :
-               error("s40: $(nrow(s)) runs of $m on SUSHI A with 5000 respondents"))
-    rr, pl = pick("radius_repair"), pick("prox_linear")
-    pl.flag == "passed" || error("s40: the reference run on SUSHI A did not stop by its own test")
-    xr, xp = stored_point(db, "s40", rr), stored_point(db, "s40", pl)
-    head = [" & radius repair & reference point \\\\"]
-    f6(v) = mm(@sprintf("%.6f", v))
-    body = [["item $i", f6(xr[i]), f6(xp[i])] for i in eachindex(xr)]
-    breaks = [length(body) + 1]
-    push!(body, ["termination", flag_word(rr.flag), flag_word(pl.flag)])
-    push!(body, ["\$f_-\$", f6(rr.f_lower), f6(pl.f_lower)])
-    push!(body, ["\$f_+\$", f6(rr.f_upper), f6(pl.f_upper)])
-    push!(body, ["residual at level 0", texnum(rr.res0), texnum(pl.res0)])
-    push!(body, ["active kinks, rank at level 0", "$(rr.nact0), $(rr.rank0)",
-                 "$(pl.nact0), $(pl.rank0)"])
-    push!(body, ["passes at level 0", rr.pass_0 ? "yes" : "no", pl.pass_0 ? "yes" : "no"])
-    push!(body, ["exact ties", tied_groups(xr), tied_groups(xp)])
-    push!(body, ["\\multicolumn{3}{l}{distance " * texnum(norm(xr .- xp)) * ", endpoints " *
-                 lu_compare((rr.f_lower, rr.f_upper), (pl.f_lower, pl.f_upper)) *
-                 " in the LU order}"])
-    emit(tee, "sushi_point", tabular("lrr", head, body, breaks),
-         "s40 SUSHI A, T = 5000, N = $(length(xr)), from zero")
-end
-
-function tables_s40(tee, db, R)
-    emit(tee, "ranking", main_table(R, GROUP_ORDER["s40"], GROUP_TEX),
-         "s40, $(nrow(R)) runs, the zero controls and N = 1000 (cost only) apart")
-    target_table(tee, db, R)
-    sushi_table(tee, db, R)
-    supplement(tee, R, "s40"; by_start = true)
-end
-
-# The final points of the NIST runs with the Bonferroni intervals (`nist_paths`), with the least
-# passing level: it separates exact zeros from near zeros.
-const START_ORDER = ["centre", "+u", "-u", "axis_sig", "axis_ns"]
-
-function nist_points_table(tee, db, R)
-    head = ["response & start & method & termination & \$\\hat z_1\$ & \$\\hat z_2\$ & " *
-            "least passing level \\\\"]
+# Per method, one row per flag, the most frequent first: the runs, and in which band their
+# residual at level 10⁻⁶ lies, each run in the first band that holds it.
+function flags_table(tee, Rs)
+    C = vcat([compared(Rs[b]) for b in ("s30", "s35", "s40", "s50")]...; cols = :union)
+    n = count(ismissing, C.res6)
+    n == 0 || error("flags: $n runs without a residual at level 1e-6")
     body, breaks = Vector{String}[], Int[]
-    zt(v) = v == 0 ? "0" : texnum(v)
-    n = 0
-    for resp in ("uniformity", "stress")
+    for m in METHODS
+        g = C[C.method .== m, :]
         isempty(body) || push!(breaks, length(body) + 1)
-        sel = R[[x.generator == "nist_cvd" && x.args.response == resp && x.args.simultaneous
-                 for x in eachrow(R)], :]
-        for s in START_ORDER, m in METHODS
-            g = sel[(sel.init_point .== s) .& (sel.method .== m), :]
-            nrow(g) == 0 && continue
-            x = g[1, :]
-            z = stored_point(db, "s50", x)
-            push!(body, [resp, START_TEX[s], METHOD_TEX[m], flag_word(x.flag), zt(z[1]),
-                         zt(z[2]), least_level(x)])
-            n += 1
+        fl = sort(unique(g.flag); by = f -> (-count(==(f), g.flag), flag_word(f)))
+        for (i, f) in enumerate(fl)
+            r = g[g.flag .== f, :res6]
+            push!(body, [i == 1 ? METHOD_TEX[m] : "", flag_word(f), string(length(r)),
+                         string(count(<=(1e-8), r)), string(count(v -> 1e-8 < v <= 1e-6, r)),
+                         string(count(v -> 1e-6 < v <= 1e-4, r)), string(count(>(1e-4), r))])
         end
     end
-    emit(tee, "nist_points", tabular("llllrrl", head, body, breaks),
-         "s50 N with Bonferroni intervals, $n runs")
-end
-
-# The column `outside` of the s50 CSV file, an additional output, not in the paper: a final point
-# outside the design region, ‖ẑ‖∞ > 1 in coded units; missing for a run that threw.
-function tables_s50(tee, db, R)
-    emit(tee, "response_surface", main_table(R, GROUP_ORDER["s50"], GROUP_TEX),
-         "s50, $(nrow(R)) runs, the centre controls and the null setting apart")
-    nist_points_table(tee, db, R)
-    R.outside = [x.errored ? missing : norm(stored_point(db, "s50", x), Inf) > 1
-                 for x in eachrow(R)]
-    supplement(tee, R, "s50"; by_start = true)
+    emit(tee, "flags", tabular("@{}llrrrrr@{}", FLAGS_HEAD, body, breaks),
+         "s30, s35, s40, s50 without controls and variants, $(nrow(C)) runs")
 end
 
 # ============================================================================
@@ -553,23 +375,23 @@ function main()
         println(tee, "  s70: the tables of Section 6 — $(Dates.now())")
         println(tee, "  Database $(a.db), read-only. Outputs of $(join(a.only, ", ")).")
         println(tee, "=" ^ 78)
-        cfg = expected_configs()
-        check_configs(db, cfg)
         Rs = Dict{String,DataFrame}()
-        for bench in ("s20", "s30", "s40", "s50")
-            bench in a.only || continue
-            R = run_table(db, bench, cfg)
-            check_cohort(db, R, bench)
-            Rs[bench] = R
+        runs = filter(!=("s10"), a.only)
+        if !isempty(runs)
+            cfg = expected_configs()
+            check_configs(db, cfg)
+            for bench in runs
+                R = run_table(db, bench, cfg)
+                check_cohort(db, R, bench)
+                log_groups(tee, R, bench)
+                Rs[bench] = R
+            end
         end
         "s10" in a.only && tables_s10(tee, db)
-        for (bench, f) in (("s20", tables_s20), ("s30", tables_s30), ("s40", tables_s40),
-                           ("s50", tables_s50))
-            haskey(Rs, bench) || continue
-            log_groups(tee, Rs[bench], bench)
-            f(tee, db, Rs[bench])
-        end
-        all(b -> haskey(Rs, b), ("s30", "s40", "s50")) && condensed_table(tee, Rs)
+        haskey(Rs, "s20") && tables_s20(tee, db, Rs["s20"])
+        haskey(Rs, "s35") && tables_s35(tee, Rs["s35"])
+        all(b -> haskey(Rs, b), ("s30", "s40", "s50")) && bench_table(tee, Rs)
+        all(b -> haskey(Rs, b), ("s30", "s35", "s40", "s50")) && flags_table(tee, Rs)
         println(tee, "  Done.")
     finally
         IntervalDStat.DBInterface.close!(db)

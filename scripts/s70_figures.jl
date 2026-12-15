@@ -2,28 +2,28 @@
 # s70_figures: the figures of Section 6, from the saved results
 # ============================================================================
 #
-# Every figure of Section 6 from results/experiments.db, read-only, with no method run again. The
-# shared rules are in s70_common.jl. The only new computations are endpoint values on plotting
-# grids, for the examples of s20 and for NIST, whose models are rebuilt from the local data and
-# checked against the stored instances.
+# Every figure of Section 6 from results/experiments_v2.db, read-only, with no method run again.
+# The shared rules are in s70_common.jl. The only new computations are endpoint values on plotting
+# grids, for the examples of s20.
 #   `cost` (s10): the LP time and the enumeration time against m; a cut enumeration is a lower
 #     bound at its cap, with its cells done.
 #   `example_ridge`, `example_spurious`, `example_not_closed` (s20): per example, the contours of
-#     f₋ and f₊, the kinks, the five paths and the paths in the (f₋, f₊) plane; for not_closed_1d
-#     the stationary set (−∞, 0) ∪ [1, ∞).
-#   `residual_time` (s30, s40, s50): the final residual at ε = 0 against the elapsed time.
+#     f₋ and f₊, the kinks, the paths and the paths in the (f₋, f₊) plane; for not_closed_1d the
+#     stationary set (−∞, 0) ∪ [1, ∞). The frame holds the paths of the runs that stopped by their
+#     own test, so a path that runs off (the weighted sum on spurious_clarke_2d) leaves it.
+#   `residual_time` (s30, s40, s50): the final residual at ε = 10⁻⁶ against the elapsed time.
 #   `endpoint_changes` (s30, s40, s50): the endpoint changes, relative and on a signed log scale.
-#   `nist_paths` (s50, an additional output, not in the paper): the NIST paths with the Bonferroni
-#     intervals, one panel per start, three per row, each response from a new row. The log gives
-#     μ of each response.
-# The residual and endpoint figures show every run of the main cohorts: the controls, N = 1000 of
-# s40, the variants of s30 S and any run that threw are left out, and the log counts them. The
+# The residual and endpoint figures show every run of the main cohorts: the controls of s40 and
+# s50, the variants of s30 S and any run that threw are left out, and the log counts them. The
 # file names and every label are in the words of the paper.
 #
 # Usage:  cd jcode && julia --project=. scripts/s70_figures.jl [flags]
-#   --only=s10,s20,s30,s40,s50   the figures of these scripts only (default all five). The
-#                                residual and endpoint figures need s30, s40 and s50 together.
-#   --db=PATH                    read the database at PATH instead of results/experiments.db
+#         julia --project=. scripts/s70_figures.jl --only=s10 --db=results/experiments.db
+#   --only=s10,s20,s30,s40,s50   the figures of these scripts only (default all but s10, whose
+#                                rows are in the database of release v1.0.0: the second line;
+#                                s35 has no figure). The residual and endpoint figures need s30,
+#                                s40 and s50.
+#   --db=PATH                    read the database at PATH instead of results/experiments_v2.db
 #   --out=DIR                    write every output, the log included, under DIR instead
 #
 # Output: output/figures/*.pdf (the names above), the console and
@@ -44,11 +44,11 @@ default(fontfamily = "Computer Modern", framestyle = :box, grid = false, legendf
         bottom_margin = 3Plots.mm)
 
 const COLOR = Dict("radius_repair" => :black, "prox_linear" => :darkorange,
-                   "gh_steepest" => :dodgerblue, "sign_cell" => :forestgreen,
-                   "gebken_peitz" => :mediumvioletred)
+                   "weighted_sum" => :saddlebrown, "gh_steepest" => :dodgerblue,
+                   "sign_cell" => :forestgreen, "gebken_peitz" => :mediumvioletred)
 const MARKER = Dict("radius_repair" => :circle, "prox_linear" => :rect,
-                    "gh_steepest" => :diamond, "sign_cell" => :utriangle,
-                    "gebken_peitz" => :dtriangle)
+                    "weighted_sum" => :hexagon, "gh_steepest" => :diamond,
+                    "sign_cell" => :utriangle, "gebken_peitz" => :dtriangle)
 # The LaTeX en dash "--" is the character U+2013 in GR's Computer Modern.
 const LABEL = Dict(m => replace(METHOD_TEX[m], "--" => "–") for m in METHODS)
 const FLAG_SHAPE = [("passed", :circle), ("time_limit", :rect), ("maxiter", :diamond),
@@ -57,9 +57,6 @@ flag_shape(f) = (i = findfirst(p -> p[1] == f, FLAG_SHAPE); i === nothing ? :sta
                  FLAG_SHAPE[i][2])
 flag_legend(f) = f == "stagnation" ? "stagnation" : flag_word(f)
 const FLOOR = 1e-17                # a computed zero residual is drawn here, with its own marker
-const START_ORDER = ["centre", "+u", "-u", "axis_sig", "axis_ns"]
-const START_NAME = Dict("centre" => "centre", "+u" => "+u", "-u" => "-u",
-                        "axis_sig" => "axis, significant", "axis_ns" => "axis, not significant")
 
 function save(tee, plt, name, cohort)
     mkpath(figures_dir())
@@ -77,9 +74,10 @@ blank() = plot(framestyle = :none, showaxis = false, ticks = false, legend = fal
 # hand, one marker and one text per row: GR sizes the marker column of its own legend with the
 # panel width, so in a narrow panel the markers covered the text and the text left the panel.
 # The markers are 0.8 FS, as in GR's legend. The rows fill the panel, at most 0.12 of it apart.
-function legend_panel(; flags::Bool = false, fill = nothing, start::Bool = false)
+function legend_panel(; flags::Bool = false, fill = nothing, start::Bool = false,
+                      methods = METHODS)
     E = Tuple[]                                     # (marker, fill, stroke, size, text)
-    for m in METHODS
+    for m in methods
         push!(E, (flags ? :circle : MARKER[m], COLOR[m], COLOR[m], 3, LABEL[m]))
     end
     if flags
@@ -179,8 +177,15 @@ pad(lo, hi) = (s = max(hi - lo, 1.0); (lo - 0.1s, hi + 0.1s))
 function figure2_2d(tee, db, R, prob)
     p = get_problem(prob)
     runs = toy_runs(db, R, prob)
-    x1 = vcat([r.pa.x1 for r in runs]...)
-    x2 = vcat([Float64.(r.pa.x2) for r in runs]...)
+    # The frame holds the runs that stopped by their own test. A run that did not may leave it:
+    # its path is clipped, and the log names it.
+    inside = [r for r in runs if r.x.flag == "passed"]
+    for r in runs
+        r.x.flag == "passed" ||
+            println(tee, "    $prob: $(r.x.method) ends with $(r.x.flag), drawn clipped")
+    end
+    x1 = vcat([r.pa.x1 for r in inside]...)
+    x2 = vcat([Float64.(r.pa.x2) for r in inside]...)
     xl, yl = pad(extrema(x1)...), pad(extrema(x2)...)
     xs, ys = range(xl...; length = 241), range(yl...; length = 241)
     FL = [endpoints(p, [x, y])[1] for y in ys, x in xs]
@@ -195,8 +200,10 @@ function figure2_2d(tee, db, R, prob)
         minimum(Φ) < 0 < maximum(Φ) &&
             contour!(cp, xs, ys, Φ; levels = [0.0], color = :black, lw = 1.4, colorbar = false)
     end
-    fp = plot(xlabel = L"f_-", ylabel = L"f_+", legend = false,
-              xticks = few_ticks(extrema(vcat([r.pa.f_lower for r in runs]...))...))
+    fl = extrema(vcat([r.pa.f_lower for r in inside]...))
+    fu = extrema(vcat([r.pa.f_upper for r in inside]...))
+    fp = plot(xlabel = L"f_-", ylabel = L"f_+", legend = false, xlims = pad(fl...),
+              ylims = pad(fu...), xticks = few_ticks(pad(fl...)...))
     for r in runs
         m = r.x.method
         plot!(cp, r.pa.x1, Float64.(r.pa.x2); color = COLOR[m], marker = MARKER[m], ms = 2.5,
@@ -210,7 +217,8 @@ function figure2_2d(tee, db, R, prob)
     scatter!(fp, [s.f_lower[1]], [s.f_upper[1]]; marker = :star5, color = :white,
              markerstrokecolor = :black, ms = 6)
     name = prob == "mondal_ghosh_2d" ? "example_ridge" : "example_spurious"
-    save(tee, plot(cp, fp, legend_panel(start = true);
+    present = [m for m in METHODS if any(r -> r.x.method == m, runs)]
+    save(tee, plot(cp, fp, legend_panel(start = true, methods = present);
                    layout = grid(1, 3; widths = [0.38, 0.32, 0.30]), size = (W, 180)), name,
          "s20 $prob, $(length(runs)) runs")
 end
@@ -258,7 +266,7 @@ end
 
 const PANELS = [("s30", "synthetic"), ("s40", "ranking"), ("s50", "response surface")]
 
-main_cohort(R) = R[[!x.control && !x.costonly && x.study != "S" && !x.errored
+main_cohort(R) = R[[!x.control && !x.variant && !x.errored
                     for x in eachrow(R)], :]
 
 const RES_TICKS = ([FLOOR, 1e-15, 1e-12, 1e-9, 1e-6, 1e-3, 1.0],
@@ -269,25 +277,26 @@ function figure3(tee, Rs)
     # One time axis and one residual axis for the three panels, from the data.
     Cs = [main_cohort(Rs[bench]) for (bench, _) in PANELS]
     ts = [max(v, 1e-6) for C in Cs for v in C.cpu_time]
-    rs = [v for C in Cs for v in skipmissing(C.res0)]
+    rs = [v for C in Cs for v in skipmissing(C.res6)]
     xl = (10.0^floor(log10(minimum(ts))), 10.0^ceil(log10(1.2maximum(ts))))
     yl = (FLOOR / 5, 3max(1.0, maximum(rs; init = 1.0)))
     for (j, (bench, title)) in enumerate(PANELS)
         C = Cs[j]
-        nun = count(ismissing, C.res0)
+        nun = count(ismissing, C.res6)
         plt = plot(xscale = :log10, yscale = :log10, xlims = xl, ylims = yl,
                    xticks = decades(xl...; step = 2), yticks = RES_TICKS,
-                   xlabel = "elapsed time (s)", ylabel = "residual at level 0",
+                   xlabel = "elapsed time (s)",
+                   ylabel = L"\mathrm{residual\ at\ level\ }10^{-6}",
                    title = "$title ($(nrow(C)) runs" * (nun > 0 ? ", $nun unavailable)" : ")"),
                    legend = false)
         hline!(plt, [1e-4, 1e-6, 1e-8]; color = :gray, ls = :dash, lw = 0.6)
         vline!(plt, [TIME_LIMIT]; color = :gray, ls = :dot, lw = 0.8)
-        A = C[.!ismissing.(C.res0), :]
-        for m in METHODS, g in groupby(A[A.method .== m, :], [:flag, :pass_0])
-            f, ps = g.flag[1], g.pass_0[1]
+        A = C[.!ismissing.(C.res6), :]
+        for m in METHODS, g in groupby(A[A.method .== m, :], [:flag, :pass_1e6])
+            f, ps = g.flag[1], g.pass_1e6[1]
             t = [max(v, 1e-6) for v in g.cpu_time]
-            z = Bool[v == 0 for v in g.res0]
-            any(.!z) && scatter!(plt, t[.!z], g.res0[.!z]; marker = flag_shape(f), ms = 2.5,
+            z = Bool[v == 0 for v in g.res6]
+            any(.!z) && scatter!(plt, t[.!z], g.res6[.!z]; marker = flag_shape(f), ms = 2.5,
                                  markercolor = ps ? COLOR[m] : :white,
                                  markerstrokecolor = COLOR[m], markerstrokewidth = 0.6)
             any(z) && scatter!(plt, t[z], fill(FLOOR, count(z)); marker = :xcross, ms = 3,
@@ -296,8 +305,8 @@ function figure3(tee, Rs)
         push!(panels, plt)
         push!(counts, "$bench $(nrow(C)) of $(nrow(Rs[bench])) ($nun unavailable)")
     end
-    lp = legend_panel(flags = true, fill = ("filled: passes at level 0",
-                                            "open: no pass at level 0"))
+    lp = legend_panel(flags = true, fill = (L"\mathrm{filled:\ passes\ at\ level\ }10^{-6}",
+                                            L"\mathrm{open:\ no\ pass\ at\ level\ }10^{-6}"))
     plt = plot(panels..., lp; layout = grid(2, 2), size = (W, 360))
     save(tee, plt, "residual_time", join(counts, ", "))
 end
@@ -343,91 +352,6 @@ function figure4(tee, Rs)
 end
 
 # ============================================================================
-# Figure 5, NIST (an additional output, not in the paper)
-# ============================================================================
-
-# The NIST model of a response with the Bonferroni intervals, rebuilt from the local data as s50
-# built it, and refused unless its name (which hashes the coefficients and terms), μ, sense and B
-# are those stored.
-function nist_problem(sel, resp::Symbol)
-    x = sel[1, :]
-    a = x.args
-    all(==(x.problem), sel.problem) || error("NIST $resp: more than one stored problem")
-    t2 = quadratic_terms(2)
-    iv = nist_response_surface(resp; level = a.level, simultaneous = true).intervals
-    m = response_surface_mu(iv.c, iv.r, t2, 2; sense = :min, margin = a.mu_margin)
-    nr = nist_response_surface(resp; level = a.level, simultaneous = true, μ = m.mu,
-                               sense = :min)
-    B = response_surface_spectral_bound(iv.c, iv.r, t2, 2; μ = m.mu)
-    (nr.problem.name == x.problem && m.mu == a.mu && B == x.inst_B && a.sense == "min") ||
-        error("NIST $resp: the rebuilt model is not the stored one (another LAPACK?)")
-    return nr.problem, m.mu
-end
-
-function figure5(tee, db, R)
-    panels, n = Any[], 0
-    for resp in (:uniformity, :stress)
-        sel = R[[x.generator == "nist_cvd" && x.args.response == String(resp) &&
-                 x.args.simultaneous for x in eachrow(R)], :]
-        p, μ = nist_problem(sel, resp)
-        println(tee, "    $resp: μ = $μ (for the caption)")
-        paths = Dict((x.init_point, x.method) => (x = x, pa = stored_path(db, x))
-                     for x in eachrow(sel))
-        z1 = vcat([v.pa.x1 for v in values(paths)]..., [-1.0, 1.0])
-        z2 = vcat([Float64.(v.pa.x2) for v in values(paths)]..., [-1.0, 1.0])
-        xl, yl = pad(extrema(z1)...), pad(extrema(z2)...)
-        xs, ys = range(xl...; length = 241), range(yl...; length = 241)
-        FL = [endpoints(p, [u, v])[1] for v in ys, u in xs]
-        FU = [endpoints(p, [u, v])[2] for v in ys, u in xs]
-        np = 0                              # panels of this response
-        for s in START_ORDER
-            any(sel.init_point .== s) || continue
-            np += 1
-            # The response only in its first title, no axis labels (z₁ and z₂ in the caption),
-            # and three ticks: the panels are narrow. ±u in math, so that − is a minus sign.
-            tl = np == 1 ? "$resp: " * START_NAME[s] :
-                 s in ("+u", "-u") ? latexstring(s) : START_NAME[s]
-            plt = plot(title = tl, xlims = xl, ylims = yl, xticks = [-1, 0, 1],
-                       yticks = [-1, 0, 1], legend = false, left_margin = 1Plots.mm,
-                       bottom_margin = 1Plots.mm)
-            contour!(plt, xs, ys, FU; levels = 12, color = :gray45, lw = 0.5, colorbar = false)
-            contour!(plt, xs, ys, FL; levels = 12, color = :gray70, ls = :dash, lw = 0.5,
-                     colorbar = false)
-            for k in 1:p.K
-                Φ = [Float64(p.φ([u, v])[k]) for v in ys, u in xs]
-                minimum(Φ) < 0 < maximum(Φ) &&
-                    contour!(plt, xs, ys, Φ; levels = [0.0], color = :black, lw = 0.8,
-                             colorbar = false)
-            end
-            plot!(plt, [-1, 1, 1, -1, -1], [-1, -1, 1, 1, -1]; color = :black, ls = :dash,
-                  lw = 0.8)
-            for m in METHODS
-                haskey(paths, (s, m)) || continue
-                v = paths[(s, m)]
-                z2p = Float64.(v.pa.x2)
-                plot!(plt, v.pa.x1, z2p; color = COLOR[m], lw = 1, marker = MARKER[m], ms = 1.8)
-                scatter!(plt, [v.pa.x1[end]], [z2p[end]]; marker = MARKER[m], ms = 4,
-                         markercolor = isequal(v.x.pass_0, true) ? COLOR[m] : :white,
-                         markerstrokecolor = COLOR[m])
-                n += 1
-            end
-            push!(panels, plt)
-        end
-        append!(panels, fill(nothing, 3cld(np, 3) - np))    # each response starts a new row
-    end
-    # Three panels per row, the legend in the first empty place.
-    # The check assesses only the final point, drawn large; the small markers are the iterates.
-    lp = legend_panel(fill = ("filled final point: passes at level 0",
-                              "open final point: no pass at level 0"))
-    i = findfirst(isnothing, panels)
-    i === nothing ? append!(panels, [lp, nothing, nothing]) : (panels[i] = lp)
-    panels = [v === nothing ? blank() : v for v in panels]
-    rows = length(panels) ÷ 3
-    save(tee, plot(panels...; layout = grid(rows, 3), size = (W, 115rows)), "nist_paths",
-         "s50 N with Bonferroni intervals, $n runs")
-end
-
-# ============================================================================
 # Main
 # ============================================================================
 
@@ -440,24 +364,24 @@ function main()
         println(tee, "  s70: the figures of Section 6 — $(Dates.now())")
         println(tee, "  Database $(a.db), read-only. Figures of $(join(a.only, ", ")).")
         println(tee, "=" ^ 78)
-        cfg = expected_configs()
-        check_configs(db, cfg)
         if "s10" in a.only
             n = q(db, "SELECT COUNT(*) AS n FROM stat_tests WHERE version = ?",
                   (STAT_TESTS_VERSION,)).n[1]
             n == TOTALS["s10"] || error("s10: $n rows, the design has $(TOTALS["s10"])")
         end
         Rs = Dict{String,DataFrame}()
-        for bench in ("s20", "s30", "s40", "s50")
-            bench in a.only || continue
-            R = run_table(db, bench, cfg)
-            check_cohort(db, R, bench)
-            Rs[bench] = R
+        runs = [b for b in ("s20", "s30", "s40", "s50") if b in a.only]   # s35 has no figure
+        if !isempty(runs)
+            cfg = expected_configs()
+            check_configs(db, cfg)
+            for bench in runs
+                R = run_table(db, bench, cfg)
+                check_cohort(db, R, bench)
+                log_groups(tee, R, bench)
+                Rs[bench] = R
+            end
         end
         "s10" in a.only && figure1(tee, db)
-        for bench in ("s20", "s30", "s40", "s50")
-            haskey(Rs, bench) && log_groups(tee, Rs[bench], bench)
-        end
         if haskey(Rs, "s20")
             figure2_2d(tee, db, Rs["s20"], "mondal_ghosh_2d")
             figure2_2d(tee, db, Rs["s20"], "spurious_clarke_2d")
@@ -467,7 +391,6 @@ function main()
             figure3(tee, Rs)
             figure4(tee, Rs)
         end
-        haskey(Rs, "s50") && figure5(tee, db, Rs["s50"])
         println(tee, "  Done.")
     finally
         IntervalDStat.DBInterface.close!(db)

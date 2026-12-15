@@ -79,10 +79,14 @@ settings_K() = [setting("ρ=$ρ K=$K", 10, K, K, ρ; curvature = 0.0, start = :n
 # The methods as (label, spec): the defaults, or the variants of study S.
 defaults() = [(s.name, s) for s in method_specs()]
 
+# The radii 10⁻¹, …, 10⁻⁸ as stored: written out, since `10.0^-k` rounds differently across Julia
+# versions (1.12 gives 1.0000000000000001e-7), which would change the configuration hash.
+const RADII_TO_1E8 = (0.1, 0.010000000000000002, 0.001, 0.0001, 1.0e-5, 1.0e-6, 1.0e-7, 1.0e-8)
+
 function variants()
     s = Dict(sp.name => sp for sp in method_specs())
     return [("gebken_peitz radii→1e-8", with_params(s["gebken_peitz"]; eps = 1e-8,
-                                                    radii = Tuple(10.0 .^ (-1:-1:-8)))),
+                                                    radii = RADII_TO_1E8)),
             ("gebken_peitz alg3", with_params(s["gebken_peitz"]; radii = (1e-3,))),
             ("gebken_peitz eps=1e-6", with_params(s["gebken_peitz"]; eps = 1e-6)),
             ("radius_repair act=0", with_params(s["radius_repair"]; eps_act = 0.0)),
