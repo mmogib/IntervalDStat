@@ -156,8 +156,10 @@ function figure1(tee, db)
              marker = :rect, ms = 3, label = "enumeration (median, range)")
     scatter!(plt, cut_m, cut_t; color = :darkorange, marker = :utriangle, ms = 4,
              label = "enumeration cut at its cap (lower bound)")
-    for (m, t, s) in zip(cut_m, cut_t, cut_s)     # below the triangle, inside the frame
-        annotate!(plt, m, t / 1.6, text(s, "Computer Modern", FS, :right, rotation = 90))
+    # Below the triangle, inside the frame, at the size of the axis labels: at the small font,
+    # rotated, they were too small to read in print.
+    for (m, t, s) in zip(cut_m, cut_t, cut_s)
+        annotate!(plt, m, t / 1.6, text(s, "Computer Modern", 5, :right, rotation = 90))
     end
     save(tee, plt, "cost", "s10 study B, $(nrow(d)) rows, $(length(cut_m)) values of m cut")
 end
@@ -204,18 +206,21 @@ function figure2_2d(tee, db, R, prob)
     fu = extrema(vcat([r.pa.f_upper for r in inside]...))
     fp = plot(xlabel = L"f_-", ylabel = L"f_+", legend = false, xlims = pad(fl...),
               ylims = pad(fu...), xticks = few_ticks(pad(fl...)...))
-    for r in runs
+    # The start first, so that the paths are drawn over it: a run that stops at once is a single
+    # marker at the start, which the star would otherwise hide. Such runs are drawn last, over the
+    # first markers of the other paths (a stable sort keeps the order of the methods otherwise).
+    s = runs[1].pa
+    scatter!(cp, [s.x1[1]], [Float64(s.x2[1])]; marker = :star5, color = :white,
+             markerstrokecolor = :black, ms = 6)
+    scatter!(fp, [s.f_lower[1]], [s.f_upper[1]]; marker = :star5, color = :white,
+             markerstrokecolor = :black, ms = 6)
+    for r in sort(runs; by = r -> r.x.iterations == 0)
         m = r.x.method
         plot!(cp, r.pa.x1, Float64.(r.pa.x2); color = COLOR[m], marker = MARKER[m], ms = 2.5,
               lw = 1)
         plot!(fp, r.pa.f_lower, r.pa.f_upper; color = COLOR[m], marker = MARKER[m], ms = 2.5,
               lw = 1)
     end
-    s = runs[1].pa
-    scatter!(cp, [s.x1[1]], [Float64(s.x2[1])]; marker = :star5, color = :white,
-             markerstrokecolor = :black, ms = 6)
-    scatter!(fp, [s.f_lower[1]], [s.f_upper[1]]; marker = :star5, color = :white,
-             markerstrokecolor = :black, ms = 6)
     name = prob == "mondal_ghosh_2d" ? "example_ridge" : "example_spurious"
     present = [m for m in METHODS if any(r -> r.x.method == m, runs)]
     save(tee, plot(cp, fp, legend_panel(start = true, methods = present);
