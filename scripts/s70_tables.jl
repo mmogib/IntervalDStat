@@ -4,23 +4,26 @@
 #
 # Every table of Section 6 from results/experiments_v2.db, read-only, with no method run again.
 # The shared rules (cohorts, referee levels, residual, rises, controls) are in s70_common.jl. Each
-# table is a LaTeX tabular for \input in Section 6, whose caption stays in the LaTeX source, except
-# `benchmarks`: a longtable, which holds its own caption and label. The file names and every label
-# are in the words of the paper.
-#   s10: `stationarity_full_rank`, the Clarke-critical instances that are not LU d-stationary,
-#     at full rank, split by the mode of v where range(Q) is a proper subspace.
-#   s20: `examples`, the 23 runs on the examples.
+# table is a LaTeX tabular for \input in Section 6 or in the supplement, whose caption stays in the
+# LaTeX source, except `benchmarks`: a longtable, which holds its own caption and label. The file
+# names and every label are in the words of the paper.
+#   s10: `stationarity_full_rank` (supplement), the Clarke-critical instances that are not LU
+#     d-stationary, at full rank, split by the mode of v where range(Q) is a proper subspace.
+#   s20: `examples` (supplement), the 23 runs on the examples.
 #   s35: `spurious`, the runs from the spurious points, one row per method.
-#   s30, s40, s50: `benchmarks`, one block per family and one row per method, with radius repair
-#     also by size, and the variants of s30 S beside their methods on the base setting.
-#   s30, s35, s40, s50: `flags`, the terminations of each method against the final residual at
-#     level 10⁻⁶, over the runs of `spurious` and `benchmarks` without the variants.
+#   s30, s40, s50: `benchmarks` (supplement), one block per family and one row per method, with
+#     radius repair also by size, and the variants of s30 S beside their methods on the base
+#     setting; and `totals`, per method the sums of its counts over the families, without the
+#     variants.
+#   s30, s35, s40, s50: `flags` (supplement), the terminations of each method against the final
+#     residual at level 10⁻⁶, over the runs of `spurious` and `benchmarks` without the variants.
 #
 # Usage:  cd jcode && julia --project=. scripts/s70_tables.jl [flags]
 #         julia --project=. scripts/s70_tables.jl --only=s10 --db=results/experiments.db
 #   --only=s10,s20,s30,s35,s40,s50   the outputs of these scripts only (default all but s10,
 #                                whose rows are in the database of release v1.0.0: the second
-#                                line). `benchmarks` needs s30, s40 and s50, `flags` also s35.
+#                                line). `benchmarks` and `totals` need s30, s40 and s50, `flags`
+#                                also s35.
 #   --db=PATH                    read the database at PATH instead of results/experiments_v2.db
 #   --out=DIR                    write every output, the log included, under DIR instead
 #
@@ -269,7 +272,7 @@ function bench_longtable(blocks)
     print_head() = (println(io, "\\toprule"); foreach(l -> println(io, l), BENCH_HEAD);
                     println(io, "\\midrule"))
     println(io, "\\begin{longtable}{@{}l", "r"^(ncol - 1), "@{}}")
-    println(io, "\\caption{", BENCH_CAPTION, "}\\label{tab:benchmarks}\\\\")
+    println(io, "\\caption{", BENCH_CAPTION, "}\\label{tab:benchmarks-full}\\\\")
     print_head()
     println(io, "\\endfirsthead")
     println(io, "\\caption[]{(continued)}\\\\")
@@ -291,8 +294,12 @@ end
 
 compared(R) = R[[!x.control && !x.variant for x in eachrow(R)], :]
 
+const TOTALS_FIELDS = (:N, :stop, :time_limit, :pass_0, :pass_1e6, :any_pass, :rise_lower,
+                       :rise_upper, :lu)
+
 function bench_table(tee, Rs)
     blocks, counts = Tuple{String,Vector{Vector{String}}}[], String[]
+    sums = Dict(m => zeros(Int, length(TOTALS_FIELDS)) for m in METHODS)
     for (fam, bench, groups) in FAMILIES
         F = compared(Rs[bench])
         F = F[[g in groups for g in F.group], :]
@@ -302,6 +309,8 @@ function bench_table(tee, Rs)
         rows = Vector{String}[]
         for m in METHODS
             g = F[F.method .== m, :]
+            s = stats(g)
+            sums[m] .+= [getfield(s, f) for f in TOTALS_FIELDS]
             push!(rows, bench_row(METHOD_TEX[m], g))
             if m == "radius_repair" && fam in SIZE_ROWS
                 for gname in groups
@@ -329,6 +338,25 @@ function bench_table(tee, Rs)
     push!(blocks, (VARIANTS_FAMILY, rows))
     push!(counts, "$VARIANTS_FAMILY $(nrow(base) ÷ length(METHODS))")
     emit(tee, "benchmarks", bench_longtable(blocks), "runs per method: " * join(counts, ", "))
+    totals_table(tee, sums)
+end
+
+# The totals of the paper: per method, the sums of the counts of `benchmarks` over its families,
+# without the variants and the size rows. Medians do not add, so there is no time column. A
+# tabular, whose caption and label stay in the paper's source.
+const TOTALS_HEAD = [
+    " & & own & time & \\multicolumn{3}{c}{passes at level} & \\multicolumn{2}{c}{rises} & " *
+    "LU- \\\\",
+    "\\cmidrule(lr){5-7}\\cmidrule(lr){8-9}",
+    "method & runs & stops & limit & \$0\$ & \$10^{-6}\$ & some & \$f_-\$ & \$f_+\$ & better \\\\"]
+
+function totals_table(tee, sums)
+    N = sums[METHODS[1]][1]
+    all(m -> sums[m][1] == N, METHODS) || error("totals: unequal runs per method")
+    body = [vcat([METHOD_TEX[m]], string.(sums[m])) for m in METHODS]
+    emit(tee, "totals", tabular("@{}l" * "r"^length(TOTALS_FIELDS) * "@{}", TOTALS_HEAD, body,
+                                Int[]),
+         "the families of `benchmarks` without the variants, $N runs per method")
 end
 
 # ============================================================================

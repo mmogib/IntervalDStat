@@ -170,6 +170,82 @@ function _decide(pd::PointData, lt::LPTestResult)
 end
 
 """
+    fuzzy_tri_decide(pd, a1; deadline = Inf, counter = nothing) -> NamedTuple
+
+The test of fuzzy LU d-stationarity for triangular coefficients (Proposition 4.11 of the paper):
+`pd` holds the data of the support (a = a₀, s and the q_k of its active set), `a1` the gradient
+of the core. The point is not fuzzy LU d-stationary if and only if some d has
+a₀ᵀd + |V₀(d)| < 0 and a₁ᵀd < 0. The cases follow the proof:
+- `:a0_zero`: a₀ = 0, stationary;
+- `:opposite`: a₁ = θa₀ with θ ≤ 0 (a₁ = 0 included), stationary;
+- `:parallel`: a₁ = θa₀ with θ > 0, the support decides (`_decide` on `lp_test`);
+- `:independent`: stationary if and only if inf V₀ ≥ 1 or sup V₀ ≤ −1 over
+  R̄ = {a₀ᵀd = −1, a₁ᵀd ≤ 0}. The supremum is +∞ when s or some q_k lies outside
+  span{a₀, a₁}, or when the final slope −ζ + Σ|ζ_k| of g(β) is positive, and g(0) otherwise.
+  The infimum is the LP of `lp_value` with the constraint a₁ᵀd ≤ 0, with a₁ scaled by a power of
+  two.
+- `:invalid`: data not finite or of the wrong length.
+The structure (a₀ = 0, a₁ ∥ a₀, span membership, the sign of the slope and g(0) ≤ −1) is decided
+exactly, on the Float64 data read as rationals, as in `_exact_eta`. Only the LP value is a
+floating-point number: within STAT_TIE of 1 it is undecided, in both the parallel and the
+independent case, as in `_decide`. Returns `(decision, case, basis, inf, sup, status)`: decision
+1 (stationary), 0 (not) or −1 (undecided); basis `:exact`, `:lp`, `:tie`, `:inexact` or `:failed`
+as in `_decide`; `inf` the LP value or η of the parallel case (NaN if not computed); `sup` the
+supremum (Inf, its value, or NaN if not computed); `status` that of the LP (`:none` if none was
+solved).
+"""
+function fuzzy_tri_decide(pd::PointData, a1::AbstractVector; deadline::Real = Inf,
+                          counter = nothing)
+    out(dec, case, basis; inf = NaN, sup = NaN, status = :none) =
+        (decision = dec, case = case, basis = basis, inf = Float64(inf), sup = Float64(sup),
+         status = status)
+    a1f = Vector{Float64}(a1)
+    (length(a1f) == length(pd.a) && _finite(pd) && all(isfinite, a1f)) ||
+        return out(-1, :invalid, :failed)
+    R(x) = Rational{BigInt}.(x)
+    A0, A1 = R(pd.a), R(a1f)
+    g00 = sum(abs2, A0)
+    g00 == 0 && return out(1, :a0_zero, :exact)
+    g01 = sum(A0 .* A1)
+    if A1 .* g00 == g01 .* A0                          # a₁ = θa₀, θ = g01/g00
+        g01 <= 0 && return out(1, :opposite, :exact)
+        lt = lp_test(pd; deadline = deadline, counter = counter)
+        dec, basis = _decide(pd, lt)
+        return out(dec, :parallel, basis; inf = lt.value, status = lt.status)
+    end
+    # a₀ and a₁ independent. The coordinates (ξ, ζ) of v in span{a₀, a₁}, or nothing.
+    g11 = sum(abs2, A1)
+    det = g00 * g11 - g01^2                            # > 0
+    function coords(v)
+        p0, p1 = sum(v .* A0), sum(v .* A1)
+        ξ = (g11 * p0 - g01 * p1) / det
+        ζ = (g00 * p1 - g01 * p0) / det
+        return v == ξ .* A0 .+ ζ .* A1 ? (ξ, ζ) : nothing
+    end
+    sup = nothing                                      # nothing: +∞
+    cs = coords(R(pd.s))
+    if cs !== nothing
+        g0, slope = -cs[1], -cs[2]
+        for q in eachcol(pd.Q)
+            ck = coords(R(q))
+            ck === nothing && (slope = nothing; break)
+            g0 += abs(ck[1])
+            slope += abs(ck[2])
+        end
+        slope !== nothing && slope <= 0 && (sup = g0)
+    end
+    supf = sup === nothing ? Inf : Float64(sup)
+    sup !== nothing && sup <= -1 && return out(1, :independent, :exact; sup = supf)
+    ω, status = lp_value(pd.a, pd.s, pd.Q; extra = _pow2(a1f), deadline = deadline,
+                         counter = counter)
+    (status == :ok && !isnan(ω)) ||
+        return out(-1, :independent, :failed; inf = ω, sup = supf, status = status)
+    abs(ω - 1) <= STAT_TIE &&
+        return out(-1, :independent, :tie; inf = ω, sup = supf, status = status)
+    return out(Int(ω >= 1), :independent, :lp; inf = ω, sup = supf, status = status)
+end
+
+"""
     stat_test(pd; cells = true, cell_time = 30.0) -> NamedTuple
 
 The checks of s10 on the data `pd`, each timed by the monotonic clock `time_ns`, in seconds, the

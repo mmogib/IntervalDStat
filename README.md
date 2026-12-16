@@ -5,7 +5,8 @@ Julia code for the paper
 > M. Alshahrani and I. Ahmad, *Directional stationarity in interval-valued optimization with
 > interval coefficients: a polynomial-time test and a descent method* (submitted).
 
-It regenerates every table and figure of Section 6 (Numerical experiments) of the paper.
+It regenerates every table and figure of Section 6 (Numerical experiments) of the paper and of
+its supplementary material.
 
 ## What the code does
 
@@ -16,7 +17,8 @@ The paper studies one interval-valued objective built from interval coefficients
 with lower and upper endpoints f₋ and f₊. A point is LU d-stationary if no direction decreases
 both endpoints. The package `IntervalDStat` implements:
 
-- the test of LU d-stationarity by one linear program (`lp_test`);
+- the test of LU d-stationarity by one linear program (`lp_test`), and its extension to
+  triangular fuzzy coefficients (`fuzzy_tri_decide`);
 - **radius repair**, the descent method of the paper (`radius_repair`);
 - the five methods it is compared with: the prox-linear method on f₊ (`prox_linear`) and on the
   weighted sum m + w/2 of the endpoints (`prox_linear` with γ = 1/2, the run label
@@ -29,9 +31,11 @@ both endpoints. The package `IntervalDStat` implements:
 
 ## Requirements
 
-- **Julia 1.10.** The results of the paper were computed with Julia 1.10.12 on one thread. Later
-  1.x versions should work. With [juliaup](https://github.com/JuliaLang/juliaup):
-  `juliaup add 1.10`, then start Julia as `julia +1.10`.
+- **Julia 1.10.** The results of the paper were computed with Julia 1.10.12 on one thread. Use
+  it: under later versions `randperm` draws other respondent subsets for the SUSHI problems of
+  `s40` and `s45`, which then refuse the published database. With
+  [juliaup](https://github.com/JuliaLang/juliaup): `juliaup add 1.10`, then start Julia as
+  `julia +1.10`.
 - The Julia packages, pinned in `Manifest.toml`. The LPs and QPs are solved by HiGHS 1.16.0
   through JuMP.
 - The two data sets below, which are not included.
@@ -57,7 +61,7 @@ SUSHI data do not allow redistribution without the permission of its authors.
 
 | Data set | Needed by | Put it in |
 |---|---|---|
-| SUSHI preference data (Kamishima) | `s40` (and `s01`, which skips it if missing) | `data/sushi/sushi3-2016/` |
+| SUSHI preference data (Kamishima) | `s40`, `s45` (and `s01`, which skips it if missing) | `data/sushi/sushi3-2016/` |
 | NIST CVD tungsten deposition experiment | `s50` (and `s01`, which skips it if missing) | `data/nist/IMPROVE-5_4_7_3.DAT` |
 
 `s70_tables.jl` and `s70_figures.jl` read only the results databases.
@@ -81,24 +85,31 @@ read the results database and run no method.
    julia --project=. scripts/s70_figures.jl --only=s10 --db=results/experiments.db
    ```
 
-The tables are written to `output/tables/` and the figures to `output/figures/`.
+The tables are written to `output/tables/` and the figures to `output/figures/`. The fuzzy test
+of Section 6.5 rebuilds the SUSHI problems, so it also needs the SUSHI data (seconds):
+
+```
+julia --project=. scripts/s45_fuzzy_ranking.jl
+```
 
 ### B. Running all experiments again (about 22 hours)
 
 Run the scripts in this order. The experiment scripts `s10` to `s50` add their runs to
-`results/experiments_v2.db`. `s01` is an optional check and writes nothing there. Then run the
-two `s70` scripts once with `--only=s10` and once without.
+`results/experiments_v2.db`. `s01` is an optional check and `s45` a test at fixed points, and
+neither writes there. Then run the two `s70` scripts once with `--only=s10` and once without.
+Sections S1–S6 are those of the supplementary material.
 
 | Script | Experiment | Section of the paper | Time on our machine |
 |---|---|---|---|
 | `scripts/s01_smoke_test.jl` | optional check that every method and the referee run | — | short |
-| `scripts/s10_stationarity_test.jl` | the LP test against Clarke criticality and against enumeration of sign cells | 6.2 | 1 h 46 min |
-| `scripts/s20_illustrations.jl` | the six methods on the three examples | 6.3 | under 1 min |
-| `scripts/s30_synthetic_benchmark.jl` | benchmark on generated problems | 6.5 | about 3.5 h |
-| `scripts/s35_spurious_points.jl` | the methods from planted spurious points | 6.4 | about 3 h |
-| `scripts/s40_ranking.jl` | ranking: SUSHI and generated comparison graphs | 6.5 | about 9.5 h |
-| `scripts/s50_response_surface.jl` | response surfaces: NIST and generated designs | 6.5 | about 4.5 h |
-| `scripts/s70_tables.jl`, `scripts/s70_figures.jl` | the tables and figures, from the database | 6 | minutes |
+| `scripts/s10_stationarity_test.jl` | the LP test against Clarke criticality and against enumeration of sign cells | 6.2, S2 | 1 h 46 min |
+| `scripts/s20_illustrations.jl` | the six methods on the three examples | 6.3, S3 | under 1 min |
+| `scripts/s30_synthetic_benchmark.jl` | benchmark on generated problems | 6.4, S5 | about 3.5 h |
+| `scripts/s35_spurious_points.jl` | the methods from planted spurious points | 6.3, S4 | about 3 h |
+| `scripts/s40_ranking.jl` | ranking: SUSHI and generated comparison graphs | 6.4, S5 | about 9.5 h |
+| `scripts/s45_fuzzy_ranking.jl` | the fuzzy test on the SUSHI problems of `s40` (run after it) | 6.5, S6 | under 1 min |
+| `scripts/s50_response_surface.jl` | response surfaces: NIST and generated designs | 6.4, S5 | about 4.5 h |
+| `scripts/s70_tables.jl`, `scripts/s70_figures.jl` | the tables and figures, from the database | 6, S2–S5 | minutes |
 
 For example:
 
@@ -133,17 +144,19 @@ a new database, `--db=PATH`).
 
 ## Outputs
 
-| In the paper | File | Script |
+| In the paper or the supplement | File | Script |
 |---|---|---|
-| Table 1 | `output/tables/stationarity_full_rank.tex` | s10 |
 | Figure 1 | `output/figures/cost.pdf` | s10 |
-| Table 2 | `output/tables/examples.tex` | s20 |
-| Figure 2 | `output/figures/example_ridge.pdf`, `example_spurious.pdf`, `example_not_closed.pdf` | s20 |
-| Table 3 | `output/tables/spurious.tex` | s35 |
-| Table 4 | `output/tables/benchmarks.tex` | s30, s40, s50 |
-| Figure 3 | `output/figures/residual_time.pdf` | s30, s40, s50 |
-| Table 5 | `output/tables/flags.tex` | s30, s35, s40, s50 |
-| Figure 4 | `output/figures/endpoint_changes.pdf` | s30, s40, s50 |
+| Table 1 | `output/tables/spurious.tex` | s35 |
+| Table 2 | `output/tables/totals.tex` | s30, s40, s50 |
+| Section 6.5, S6 | `output/tables/fuzzy_ranking.csv` | s45 |
+| Table S1 | `output/tables/stationarity_full_rank.tex` | s10 |
+| Table S2 | `output/tables/examples.tex` | s20 |
+| Figure S1 | `output/figures/example_ridge.pdf`, `example_spurious.pdf`, `example_not_closed.pdf` | s20 |
+| Table S3 | `output/tables/benchmarks.tex` | s30, s40, s50 |
+| Figure S2 | `output/figures/residual_time.pdf` | s30, s40, s50 |
+| Table S4 | `output/tables/flags.tex` | s30, s35, s40, s50 |
+| Figure S3 | `output/figures/endpoint_changes.pdf` | s30, s40, s50 |
 
 The tables are LaTeX fragments for `\input`, using the package `booktabs` and, for
 `benchmarks.tex`, `longtable`, which holds its own caption. Each script also writes a log to

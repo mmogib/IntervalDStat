@@ -73,6 +73,7 @@ export
     CHECKPOINT_LEVELS, CheckpointRow, checkpoint_iterates, checkpoints,
     # The test of stationarity on random first-order data (s10)
     STAT_TESTS_VERSION, STAT_TIE, clarke_critical_data, stat_test, stat_test_done,
+    fuzzy_tri_decide,
     insert_stat_tests!,
     export_stat_tests_csv,
     # Problems with a spurious Clarke-critical point (s35)

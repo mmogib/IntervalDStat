@@ -3191,6 +3191,79 @@ Base.:>=(::Float64, d::FlipDeadline) = (d.n[] += 1) > 1
         @test_throws ArgumentError spurious_dependent_problem(n = 5, m = 5, seed = 1)
     end
 
+    # ── s45: the test of fuzzy LU d-stationarity for triangular coefficients ───────────────────
+    @testset "Fuzzy triangular test (s45)" begin
+        e(i) = (v = zeros(3); v[i] = 1.0; v)
+        none = zeros(3, 0)
+        dec(r) = (r.decision, r.case, r.basis)
+        # a₀ = 0: stationary.
+        @test dec(fuzzy_tri_decide(PointData(zeros(3), zeros(3), none, Int[]), e(1))) ==
+              (1, :a0_zero, :exact)
+        # a₁ = θa₀ with θ ≤ 0, a₁ = 0 included: stationary, although the support is not.
+        pd0 = PointData(e(1), zeros(3), none, Int[])
+        for a1 in (-2 .* e(1), zeros(3))
+            @test dec(fuzzy_tri_decide(pd0, a1)) == (1, :opposite, :exact)
+        end
+        # a₁ = θa₀ with θ > 0: the support decides, here not stationary and stationary (η = −2).
+        @test dec(fuzzy_tri_decide(pd0, 3 .* e(1)))[1:2] == (0, :parallel)
+        @test dec(fuzzy_tri_decide(PointData(e(1), 2 .* e(1), none, Int[]), 0.5 .* e(1))) ==
+              (1, :parallel, :exact)
+        # Independent: a₁ = −e₁ + εe₂ with s = Q = 0 is not stationary for every ε > 0, so
+        # collinearity must not be decided with a tolerance. g ≡ 0, so the supremum is 0.
+        for ε in (1e-3, 1.0)
+            r = fuzzy_tri_decide(pd0, -e(1) .+ ε .* e(2))
+            @test dec(r) == (0, :independent, :lp) && r.sup == 0.0 &&
+                  isapprox(r.inf, 0; atol = 1e-12)
+        end
+        # s = 2e₁ − εe₂ with a₁ = e₂: g(β) = −2 + εβ. Its supremum is +∞ for ε > 0, so not
+        # stationary, and −2 for ε = 0, so stationary without an LP.
+        r = fuzzy_tri_decide(PointData(e(1), [2.0, -1e-3, 0.0], none, Int[]), e(2))
+        @test dec(r) == (0, :independent, :lp) && r.sup == Inf && r.inf ≈ -2.0
+        r = fuzzy_tri_decide(PointData(e(1), 2 .* e(1), none, Int[]), e(2))
+        @test dec(r) == (1, :independent, :exact) && r.sup == -2.0 && r.status == :none
+        # A q_k outside span{a₀, a₁}, and a q_k in it with a positive final slope: both give an
+        # infinite supremum and a point that is not stationary.
+        r = fuzzy_tri_decide(PointData(e(1), 2 .* e(1), reshape(e(3), 3, 1), [1]), e(2))
+        @test dec(r) == (0, :independent, :lp) && r.sup == Inf
+        r = fuzzy_tri_decide(PointData(e(1), 2 .* e(1), reshape(2 .* e(2), 3, 1), [1]), e(2))
+        @test dec(r) == (0, :independent, :lp) && r.sup == Inf
+        # q₁ = 2e₁ in the plane: sup = 2, and the LP value 2 > 1 makes the point stationary.
+        r = fuzzy_tri_decide(PointData(e(1), zeros(3), reshape(2 .* e(1), 3, 1), [1]), e(2))
+        @test dec(r) == (1, :independent, :lp) && r.sup == 2.0 && r.inf ≈ 2.0
+        # s = e₃ outside the plane: sup = +∞, and the LP value 0 < 1.
+        r = fuzzy_tri_decide(PointData(e(1), e(3), reshape(2 .* e(3), 3, 1), [1]), e(2))
+        @test dec(r) == (0, :independent, :lp) && r.sup == Inf
+        # s = 2e₁ + 3e₂ and q₁ = e₂: final slope −3 + 1 < 0, so sup = g(0) = −2 and stationary.
+        r = fuzzy_tri_decide(PointData(e(1), [2.0, 3.0, 0.0], reshape(e(2), 3, 1), [1]), e(2))
+        @test dec(r) == (1, :independent, :exact) && r.sup == -2.0
+        # A tie: q₁ = e₁ in the plane, sup = 1, and the LP value is exactly 1.
+        r = fuzzy_tri_decide(PointData(e(1), zeros(3), reshape(e(1), 3, 1), [1]), e(2))
+        @test dec(r) == (-1, :independent, :tie) && r.sup == 1.0 && r.inf ≈ 1.0
+        # A failed LP is undecided, never stationary.
+        r = fuzzy_tri_decide(pd0, -e(1) .+ e(2); deadline = time() - 1)
+        @test dec(r) == (-1, :independent, :failed) && r.status == :no_time
+        # Invalid data.
+        @test dec(fuzzy_tri_decide(pd0, [NaN, 0.0, 0.0])) == (-1, :invalid, :failed)
+        @test dec(fuzzy_tri_decide(pd0, [1.0, 0.0])) == (-1, :invalid, :failed)
+        # The symmetric control a₁ = a₀ gives the verdict of the support.
+        pds = point_data(get_problem("spurious_clarke_2d"), [0.0, 0.0])
+        @test fuzzy_tri_decide(pds, pds.a).decision ==
+              first(IntervalDStat._decide(pds, lp_test(pds))) == 0
+        # At x = 0 of a ranking problem every pair is active and each core lies in its support,
+        # so the asymmetric verdict equals that of the support.
+        d = PairwiseData("toy", 3, [1, 1, 2], [2, 3, 3], [10, 20, 30], [7, 15, 10], [0, 1, 2])
+        q = ranking_problem(d; κ = 0.1)
+        ω, p̂ = d.n ./ sum(d.n), d.wins ./ d.n
+        ℓ, u = probability_intervals(d)
+        @test all(ℓ .<= p̂ .<= u) && any(p̂ .!= (ℓ .+ u) ./ 2)
+        pdz = point_data(q, zeros(3))
+        @test length(pdz.active) == 3
+        a1 = q.∇h(zeros(3)) .+ incidence(d)' * (-ω .* p̂)
+        r = fuzzy_tri_decide(pdz, a1)
+        @test r.decision ==
+              first(IntervalDStat._decide(pdz, lp_test(pdz))) != -1
+    end
+
     # ── s30: the table `instances`, its export, the variants of study S ─────────────────────────
     @testset "Instances (s30)" begin
         sp = synthetic_problem(n = 3, K = 6, nA = 4, rank_A = 2, seed = 7)
